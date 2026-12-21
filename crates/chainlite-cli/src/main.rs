@@ -46,6 +46,11 @@ enum Cmd {
         /// `eth_getBlockReceipts`. Repeatable for fallbacks.
         #[arg(long = "verify-rpc")]
         verify_rpc: Vec<String>,
+        /// Learn about new blocks from this WebSocket URL (`wss://…`, `eth_subscribe`)
+        /// instead of polling `--rpc`: events arrive as soon as their block does.
+        /// Repeatable for fallbacks.
+        #[arg(long)]
+        ws: Vec<String>,
         /// For `--watch` entries new to an existing file: download their history from this
         /// block instead of from the file's first block. It loads in the background.
         #[arg(long)]
@@ -130,6 +135,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             once,
             compact_every,
             verify_rpc,
+            ws,
             new_from,
             drop_unwatched,
         } => {
@@ -157,6 +163,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             for url in verify_rpc {
                 b = b.verify(url);
+            }
+            for url in ws {
+                b = b.ws(url);
             }
             let db = b.start().await?;
             let mut sub = db.subscribe_all();

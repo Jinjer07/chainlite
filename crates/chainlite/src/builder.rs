@@ -299,6 +299,8 @@ pub struct Builder {
     drop_unwatched: bool,
     #[cfg(feature = "verify")]
     trusted: Option<Trusted>,
+    #[cfg(feature = "ws")]
+    ws_urls: Vec<String>,
 }
 
 #[cfg(feature = "verify")]
@@ -338,6 +340,8 @@ impl Builder {
             drop_unwatched: false,
             #[cfg(feature = "verify")]
             trusted: None,
+            #[cfg(feature = "ws")]
+            ws_urls: Vec::new(),
         }
     }
 
@@ -508,6 +512,21 @@ impl Builder {
     #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
     pub fn verify_with(mut self, client: impl Rpc) -> Self {
         self.trusted = Some(Trusted::Client(Arc::new(client)));
+        self
+    }
+
+    /// Learns about new blocks from a WebSocket subscription (`eth_subscribe("newHeads")`,
+    /// e.g. `wss://…`) instead of polling the RPC every
+    /// [`poll_interval`](Self::poll_interval): new events are stored about as soon as their
+    /// block appears. Block data still comes from [`rpc`](Self::rpc).
+    ///
+    /// The connection is reopened when it drops; meanwhile the RPC is polled, and while it
+    /// is up it is still polled every 30 seconds in case announcements stop.
+    /// [`SyncStatus::subscribed`] tells which mode is on. Repeat to add fallback URLs.
+    #[cfg(feature = "ws")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "ws")))]
+    pub fn ws(mut self, url: impl Into<String>) -> Self {
+        self.ws_urls.push(url.into());
         self
     }
 
@@ -702,16 +721,36 @@ impl Builder {
             Some(t) => syncer.with_trusted(t),
             None => syncer,
         };
-        let syncer = syncer.run();
-        let task = match self.compact_every {
-            None => tokio::spawn(syncer),
-            Some((every, mode)) => {
-                let compactor = compact_periodically(shared.clone(), every, mode);
-                tokio::spawn(async move {
-                    tokio::join!(syncer, compactor);
-                })
-            }
+        #[cfg(feature = "ws")]
+        let (syncer, heads) = if self.ws_urls.is_empty() {
+            (syncer, None)
+        } else {
+            let (tx, rx) = watch::channel(0);
+            let follow = crate::heads::follow(self.ws_urls.clone(), tx, shared.clone());
+            (syncer.with_heads(rx), Some(follow))
         };
+        #[cfg(not(feature = "ws"))]
+        let heads: Option<std::future::Pending<()>> = None;
+        let syncer = syncer.run();
+        let compactor = self
+            .compact_every
+            .map(|(every, mode)| compact_periodically(shared.clone(), every, mode));
+        // One task, so aborting it on shutdown stops everything.
+        let task = tokio::spawn(async move {
+            tokio::join!(
+                syncer,
+                async {
+                    if let Some(c) = compactor {
+                        c.await;
+                    }
+                },
+                async {
+                    if let Some(h) = heads {
+                        h.await;
+                    }
+                }
+            );
+        });
         Ok(ChainLite {
             inner: Arc::new(Inner {
                 shared,

@@ -39,6 +39,8 @@ pub(crate) struct Syncer {
     view: ChainView,
     /// Source of trusted headers (`verify` feature); `None`: logs are taken on trust.
     trusted: Option<Arc<dyn Rpc>>,
+    /// New head numbers from a WebSocket subscription (`ws` feature).
+    heads: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 impl Syncer {
@@ -53,6 +55,42 @@ impl Syncer {
             successes_at_ceiling: 0,
             view: ChainView::default(),
             trusted: None,
+            heads: None,
+        }
+    }
+
+    /// Wakes up on new heads from a subscription instead of polling every `poll_interval`.
+    #[cfg(feature = "ws")]
+    pub fn with_heads(mut self, heads: tokio::sync::watch::Receiver<u64>) -> Self {
+        self.heads = Some(heads);
+        self
+    }
+
+    /// Waits until a new block may exist: the next announced head while the subscription is
+    /// up (polling rarely, in case announcements stop), otherwise `poll_interval`.
+    async fn idle(&mut self) {
+        /// Polling interval while the subscription is up: a safety net only.
+        const SUBSCRIBED_POLL: Duration = Duration::from_secs(30);
+        let Some(heads) = &mut self.heads else {
+            return tokio::time::sleep(self.cfg.poll_interval).await;
+        };
+        // Also wake when the subscription comes up or goes down, to switch modes at once.
+        let mut status = self.shared.status.subscribe();
+        let subscribed = status.borrow_and_update().subscribed;
+        let wait = if subscribed {
+            self.cfg.poll_interval.max(SUBSCRIBED_POLL)
+        } else {
+            self.cfg.poll_interval
+        };
+        tokio::select! {
+            changed = heads.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep(self.cfg.poll_interval).await;
+                }
+            }
+            // (`wait_for` returns a lock guard, which must not be held by the task.)
+            _ = async { status.wait_for(|s| s.subscribed != subscribed).await.is_ok() } => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 
@@ -75,7 +113,7 @@ impl Syncer {
                 Ok(Step::Advanced) => backoff = MIN_BACKOFF,
                 Ok(Step::Idle) => {
                     backoff = MIN_BACKOFF;
-                    tokio::time::sleep(self.cfg.poll_interval).await;
+                    self.idle().await;
                 }
                 Err(e) => {
                     warn!(error = %e, "sync step failed; will retry");

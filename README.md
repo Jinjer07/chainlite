@@ -9,15 +9,17 @@ Docker or a separate service.
 
 > Think *SQLite for blockchain data*. Server indexers such as rindexer are the Postgres.
 
-> **0.2:** with the `verify` feature, every stored log is checked against block headers
-> from a trusted light client, so a lying RPC provider cannot slip in a fake event —
-> see [Verification](#verification).
+> **0.3:** [typed events](#typed-events) declared with `sol!`,
+> [new blocks over WebSocket](#new-blocks-over-websocket), and a watch list you can
+> [change](#changing-what-you-watch) on an existing file. Since 0.2, with the `verify`
+> feature, every stored log is checked against headers from a trusted light client — see
+> [Verification](#verification).
 
 ## Quick start
 
 ```toml
 [dependencies]
-chainlite = "0.2"
+chainlite = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -92,7 +94,7 @@ for ev in q {
 
 ## Typed events
 
-*In `main`, coming in 0.3.* Declare events with `chainlite::sol!` (alloy's `sol!`, no extra
+Declare events with `chainlite::sol!` (alloy's `sol!`, no extra
 dependency) and get Rust structs instead of field lookups by name:
 
 ```rust,ignore
@@ -170,6 +172,30 @@ chainlite sync --db tokens.db --rpc $RPC --watch "$USDC" --drop-unwatched   # US
 Checked on mainnet: a file of USDC transfers reopened with USDT; both match `eth_getLogs`
 exactly (5,877 and 7,060 events over 63 blocks).
 
+## New blocks over WebSocket
+
+By default ChainLite asks the RPC for the head every `poll_interval` (2 s). With the `ws`
+feature it subscribes to new blocks instead (`eth_subscribe("newHeads")`) and stores their
+events about as soon as they appear, without requests in between:
+
+```toml
+chainlite = { version = "0.3", features = ["ws"] }
+```
+
+```rust,ignore
+let db = ChainLite::open("usdc.db")
+    .rpc("https://eth-mainnet.example/KEY")
+    .ws("wss://eth-mainnet.example/KEY")
+    .watch_event::<Transfer>(usdc)
+    .start()
+    .await?;
+```
+
+The subscription only says *when* to look: blocks, logs and reorg checks still go through
+`rpc`. If the socket drops, ChainLite polls until it reconnects; `db.status().subscribed`
+shows the current mode. On mainnet a block was stored about 0.2 s after it was announced.
+CLI: `chainlite sync --ws wss://…`.
+
 ## Verification
 
 An RPC provider can return events that never happened, change their values or leave some
@@ -177,7 +203,7 @@ out, and an indexer that stores what it is given cannot tell. With the `verify` 
 ChainLite checks every block before storing it:
 
 ```toml
-chainlite = { version = "0.2", features = ["verify"] }
+chainlite = { version = "0.3", features = ["verify"] }
 ```
 
 ```rust,ignore
@@ -267,13 +293,13 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 - One network per file.
 - Reorgs deeper than the stored history (128 recent blocks) stop the sync with
   `Error::DeepReorg`; use `Finality::Confirmations` or `Finalized` on chains where that matters.
-- Polling only (no WebSocket subscriptions yet). No WASM.
+- No WASM.
 
 ## Roadmap
 
 - **v0.2** ✓ — verification against trusted headers (`verify` feature).
-- **v0.3** — ✓ changing the watch list of an existing file; ✓ typed events via `sol!`;
-  WebSocket head subscription.
+- **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
+  new blocks over WebSocket (`ws` feature).
 - Later — derived tables (e.g. balances), several networks per file, CSV/Parquet export.
 
 ## Development

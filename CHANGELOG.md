@@ -4,7 +4,13 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-21
+
 ### Added
+- New blocks over WebSocket (`ws` feature): `Builder::ws(url)` subscribes to
+  `eth_subscribe("newHeads")` and syncs as soon as a block is announced instead of polling
+  every `poll_interval`. Reconnects on its own and polls meanwhile;
+  `SyncStatus::subscribed` tells the mode. CLI: `sync --ws URL`.
 - Changing the watch list of an existing file. Added contracts and events are back-filled
   in the background while the main sync goes on, resumable across restarts and safe under
   reorgs (and verified with the `verify` feature). `Builder::watch_from` picks where their
@@ -28,6 +34,13 @@ All notable changes are documented here. The project follows [Semantic Versionin
   (`Notification<T = Event>`).
 - Files with history still loading should not be opened by ChainLite 0.2 or older: it
   would not finish loading it.
+
+### Checked on mainnet
+- Watch-list change: a USDC file reopened with USDT; both match `eth_getLogs`
+  (5877 and 7060 events).
+- Typed reads of 12 937 USDC/USDT events equal the string-based ones field by field.
+- WebSocket: blocks stored ~0.2 s after announcement, no requests between blocks;
+  860 USDC transfers equal `eth_getLogs`.
 
 ## [0.2.0] — 2026-12-21
 
@@ -73,6 +86,7 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Jinjer07/chainlite/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Jinjer07/chainlite/compare/v0.1.0-beta.1...v0.2.0
 [0.1.0-beta.1]: https://github.com/Jinjer07/chainlite/releases/tag/v0.1.0-beta.1

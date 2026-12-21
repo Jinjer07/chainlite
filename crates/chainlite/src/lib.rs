@@ -46,6 +46,11 @@
 //!   cursor of each batch are committed in one transaction, so a crash never leaves
 //!   duplicates or gaps.
 //!
+//! ## New blocks over WebSocket
+//!
+//! With the `ws` feature, [`Builder::ws`] subscribes to new heads and syncs as soon as a
+//! block is announced instead of polling (requires the feature).
+//!
 //! ## Verification
 //!
 //! With the `verify` feature every block is checked against headers from a trusted node,
@@ -57,6 +62,8 @@
 mod abi;
 mod builder;
 mod error;
+#[cfg(feature = "ws")]
+mod heads;
 pub mod mock;
 mod query;
 pub mod rpc;

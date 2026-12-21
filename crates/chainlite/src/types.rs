@@ -352,4 +352,7 @@ pub struct SyncStatus {
     pub last_error: Option<String>,
     /// `true` while the history of contracts added to an existing file is being downloaded.
     pub backfilling: bool,
+    /// `true` while new blocks are announced by a WebSocket subscription (`ws` feature,
+    /// [`Builder::ws`](crate::Builder)); otherwise the RPC is polled.
+    pub subscribed: bool,
 }
