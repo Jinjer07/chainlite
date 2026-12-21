@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-21
+
 ### Added
 - Balances and aggregates: `Builder::aggregate` with `Aggregate::balances`, `sum` and
   `count` (grouped with `.by(field)`), updated in the same transaction as the events and
@@ -126,7 +128,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Jinjer07/chainlite/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Jinjer07/chainlite/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Jinjer07/chainlite/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Jinjer07/chainlite/compare/v0.1.0-beta.1...v0.2.0

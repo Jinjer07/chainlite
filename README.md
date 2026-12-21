@@ -9,17 +9,17 @@ Docker or a separate service.
 
 > Think *SQLite for blockchain data*. Server indexers such as rindexer are the Postgres.
 
-> **0.3:** [typed events](#typed-events) declared with `sol!`,
-> [new blocks over WebSocket](#new-blocks-over-websocket), and a watch list you can
-> [change](#changing-what-you-watch) on an existing file. Since 0.2, with the `verify`
-> feature, every stored log is checked against headers from a trusted light client — see
-> [Verification](#verification).
+> **0.4:** [balances, sums and counts](#balances-and-aggregates) kept during sync, also at
+> past blocks; [queries](#queries) that read only what they return; streaming export.
+> Files from 0.2 and 0.3 are upgraded when opened, and older versions cannot open them
+> afterwards. With the `verify` feature every stored log is checked against headers from a
+> trusted light client — see [Verification](#verification).
 
 ## Quick start
 
 ```toml
 [dependencies]
-chainlite = "0.3"
+chainlite = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -99,7 +99,7 @@ conditions on several indexed fields are intersected in the index, and `count` d
 touch the events when the index can answer. On a file of 300,000 transfers
 (`examples/query_bench.rs`):
 
-| query | 0.3.1 | now |
+| query | 0.3.1 | 0.4 |
 |---|---:|---:|
 | `count()` | 277 ms | 9.5 ms |
 | newest 10 | 9.3 ms | 0.011 ms |
@@ -256,7 +256,7 @@ feature it subscribes to new blocks instead (`eth_subscribe("newHeads")`) and st
 events about as soon as they appear, without requests in between:
 
 ```toml
-chainlite = { version = "0.3", features = ["ws"] }
+chainlite = { version = "0.4", features = ["ws"] }
 ```
 
 ```rust,ignore
@@ -280,7 +280,7 @@ out, and an indexer that stores what it is given cannot tell. With the `verify` 
 ChainLite checks every block before storing it:
 
 ```toml
-chainlite = { version = "0.3", features = ["verify"] }
+chainlite = { version = "0.4", features = ["verify"] }
 ```
 
 ```rust,ignore
@@ -384,7 +384,7 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 - **v0.2** ✓ — verification against trusted headers (`verify` feature).
 - **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
   new blocks over WebSocket (`ws` feature).
-- **v0.4** — balances, sums and counts kept during sync; lazy queries; streaming export.
+- **v0.4** ✓ — balances, sums and counts kept during sync; lazy queries; streaming export.
 - Later — aggregates per day or hour, Parquet export, several networks per file.
 
 ## Development
