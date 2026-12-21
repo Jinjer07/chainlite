@@ -1,0 +1,22 @@
+[package]
+name = "chainlite-cli"
+description = "Command-line tool for ChainLite databases: sync, query, stats, compact."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ethereum", "evm", "indexer", "cli"]
+categories = ["command-line-utilities", "cryptography::cryptocurrencies"]
+
+[[bin]]
+name = "chainlite"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+chainlite = { path = "../chainlite", version = "=0.1.0-beta.1" }
+clap = { version = "4", features = ["derive"] }
+tokio = { workspace = true, features = ["signal"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

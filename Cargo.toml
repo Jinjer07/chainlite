@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/chainlite", "crates/chainlite-cli"]
+
+[workspace.package]
+version = "0.1.0-beta.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.90"
+repository = "https://github.com/Jinjer07/chainlite"
+
+[workspace.dependencies]
+alloy-primitives = { version = "1.8", features = ["serde"] }
+alloy-dyn-abi = "1.8"
+alloy-json-abi = "1.8"
+redb = "5"
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+thiserror = "2"
+tracing = "0.1"

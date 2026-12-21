@@ -1,0 +1,363 @@
+//! Background synchronisation: backfill in adaptive ranges, then follow the head block by
+//! block, detecting reorgs through the parent-hash chain.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tracing::{debug, info, warn};
+
+use crate::builder::Shared;
+use crate::error::{Error, Result, RpcError};
+use crate::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
+use crate::store::ChainView;
+use crate::types::{BlockHeader, Finality, Notification, RawLog};
+
+#[derive(Debug, Clone)]
+pub(crate) struct SyncConfig {
+    pub finality: Finality,
+    pub poll_interval: Duration,
+    pub initial_range: u64,
+    pub max_range: u64,
+    /// Blocks closer than this to the target are processed one by one with hash checks.
+    pub reorg_window: u64,
+}
+
+enum Step {
+    Advanced,
+    Idle,
+}
+
+pub(crate) struct Syncer {
+    shared: Arc<Shared>,
+    rpc: Arc<dyn Rpc>,
+    cfg: SyncConfig,
+    range: u64,
+    /// Smallest range the provider rejected; growth stays below it until it is re-probed.
+    ceiling: Option<u64>,
+    successes_at_ceiling: u32,
+    view: ChainView,
+}
+
+impl Syncer {
+    pub fn new(shared: Arc<Shared>, rpc: Arc<dyn Rpc>, cfg: SyncConfig) -> Self {
+        let range = cfg.initial_range.clamp(1, cfg.max_range.max(1));
+        Self {
+            shared,
+            rpc,
+            cfg,
+            range,
+            ceiling: None,
+            successes_at_ceiling: 0,
+            view: ChainView::default(),
+        }
+    }
+
+    pub async fn run(mut self) {
+        const MIN_BACKOFF: Duration = Duration::from_millis(200);
+        let mut backoff = MIN_BACKOFF;
+        loop {
+            let gate = Arc::clone(&self.shared);
+            let guard = gate.store.gate.read().await;
+            let result = self.step().await;
+            drop(guard);
+            match result {
+                Ok(Step::Advanced) => backoff = MIN_BACKOFF,
+                Ok(Step::Idle) => {
+                    backoff = MIN_BACKOFF;
+                    tokio::time::sleep(self.cfg.poll_interval).await;
+                }
+                Err(e) => {
+                    warn!(error = %e, "sync step failed; will retry");
+                    self.shared
+                        .status
+                        .send_modify(|s| s.last_error = Some(e.to_string()));
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                }
+            }
+        }
+    }
+
+    fn filter(&self, blocks: BlockSelector) -> LogFilter {
+        LogFilter {
+            addresses: self.shared.registry.addresses().to_vec(),
+            topic0: self.shared.registry.selectors().to_vec(),
+            blocks,
+        }
+    }
+
+    async fn step(&mut self) -> Result<Step> {
+        let store = &self.shared.store;
+        let next = store.next_block()?;
+        let head = call(&*self.rpc, |r| r.block_number()).await?;
+        let finalized = match call(&*self.rpc, |r| r.header(BlockTag::Finalized)).await {
+            Ok(h) => h.map(|h| h.number),
+            Err(e) if e.is_transient() => return Err(e.into()),
+            Err(_) => None, // the node does not know the `finalized` tag
+        };
+        let target = match self.cfg.finality {
+            Finality::Latest => head,
+            Finality::Confirmations(n) => head.saturating_sub(n),
+            Finality::Finalized => finalized.ok_or_else(|| {
+                Error::Config(
+                    "the RPC does not report a finalized block; use Finality::Confirmations".into(),
+                )
+            })?,
+        };
+        let view = ChainView { head, finalized };
+        if view != self.view {
+            store.set_chain_view(view)?;
+            self.view = view;
+        }
+        self.shared.status.send_modify(|s| {
+            s.next_block = next;
+            s.head = head;
+            s.target = target;
+            s.synced = next > target;
+            s.last_error = None;
+        });
+
+        if next > target {
+            // The chain may have become shorter after a reorg: make sure our tip still exists.
+            if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(next).await? {
+                self.handle_reorg().await?;
+                return Ok(Step::Advanced);
+            }
+            return Ok(Step::Idle);
+        }
+
+        let safe = match self.cfg.finality {
+            Finality::Finalized => target,
+            _ => target.saturating_sub(self.cfg.reorg_window),
+        };
+        if next <= safe {
+            let to = safe.min(next.saturating_add(self.range - 1));
+            self.backfill(next, to).await
+        } else {
+            self.follow(next).await
+        }
+    }
+
+    async fn tip_is_canonical(&self, next: u64) -> Result<bool> {
+        if next == 0 {
+            return Ok(true);
+        }
+        let Some(prev) = self.shared.store.block(next - 1)? else {
+            return Ok(true);
+        };
+        Ok(call(&*self.rpc, |r| r.header(BlockTag::Number(next - 1)))
+            .await?
+            .is_some_and(|h| h.hash == prev.hash()))
+    }
+
+    /// Range mode, far from the head: one `eth_getLogs` for many blocks.
+    async fn backfill(&mut self, from: u64, to: u64) -> Result<Step> {
+        if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(from).await? {
+            self.handle_reorg().await?;
+            return Ok(Step::Advanced);
+        }
+        let filter = self.filter(BlockSelector::Range { from, to });
+        let logs = match call(&*self.rpc, |r| r.logs(&filter)).await {
+            Ok(logs) => logs,
+            Err(RpcError::TooManyResults(msg)) => {
+                if from == to {
+                    return Err(Error::Rpc(RpcError::TooManyResults(format!(
+                        "block {from} alone exceeds the provider limit: {msg}"
+                    ))));
+                }
+                let tried = to - from + 1;
+                self.ceiling = Some(self.ceiling.map_or(tried, |c| c.min(tried)));
+                self.successes_at_ceiling = 0;
+                self.range = (to - from).div_ceil(2).max(1);
+                debug!(
+                    range = self.range,
+                    "provider limit hit, shrinking block range"
+                );
+                return Ok(Step::Advanced);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let header = call(&*self.rpc, |r| r.header(BlockTag::Number(to)))
+            .await?
+            .ok_or_else(|| Error::Inconsistent(format!("block {to} not found")))?;
+        if header.number != to {
+            return Err(Error::Inconsistent(format!(
+                "asked for block {to}, got {}",
+                header.number
+            )));
+        }
+        if logs
+            .iter()
+            .any(|l| l.block_number == to && l.block_hash != header.hash)
+        {
+            return Err(Error::Inconsistent(format!(
+                "block {to} changed during the request"
+            )));
+        }
+        let logs = self.clean(logs, from, to)?;
+        let n = logs.len();
+        let events =
+            self.shared
+                .store
+                .apply(&self.shared.registry, &logs, &[header], to + 1, self.view)?;
+        if to - from + 1 >= self.range {
+            self.grow_range();
+        }
+        info!(from, to, logs = n, "backfilled");
+        self.emit(events, to + 1);
+        Ok(Step::Advanced)
+    }
+
+    /// Grows the range by ~25%, but not into a size the provider already rejected. After 100
+    /// successes just below the ceiling it is forgotten, in case the limit was response-size
+    /// based and the data got sparser.
+    fn grow_range(&mut self) {
+        let mut next = (self.range + self.range / 4 + 1).min(self.cfg.max_range);
+        if let Some(c) = self.ceiling
+            && next >= c
+        {
+            next = c.saturating_sub(1).max(1);
+            self.successes_at_ceiling += 1;
+            if self.successes_at_ceiling >= 100 {
+                self.ceiling = None;
+                self.successes_at_ceiling = 0;
+            }
+        }
+        self.range = next;
+    }
+
+    /// Head mode: one block at a time, checking `parent_hash` against the stored chain.
+    async fn follow(&mut self, n: u64) -> Result<Step> {
+        let Some(header) = call(&*self.rpc, |r| r.header(BlockTag::Number(n))).await? else {
+            return Ok(Step::Idle);
+        };
+        if header.number != n {
+            return Err(Error::Inconsistent(format!(
+                "asked for block {n}, got {}",
+                header.number
+            )));
+        }
+        if n > 0
+            && let Some(prev) = self.shared.store.block(n - 1)?
+            && prev.hash() != header.parent_hash
+        {
+            self.handle_reorg().await?;
+            return Ok(Step::Advanced);
+        }
+        let filter = self.filter(BlockSelector::Hash(header.hash));
+        let logs = call(&*self.rpc, |r| r.logs(&filter)).await?;
+        if logs.iter().any(|l| l.block_hash != header.hash) {
+            return Err(Error::Inconsistent(format!(
+                "logs of another block returned for block {n}"
+            )));
+        }
+        let logs = self.clean(logs, n, n)?;
+        let events =
+            self.shared
+                .store
+                .apply(&self.shared.registry, &logs, &[header], n + 1, self.view)?;
+        debug!(block = n, logs = events.len(), "followed");
+        self.emit(events, n + 1);
+        Ok(Step::Advanced)
+    }
+
+    /// Drops logs that are outside the range or not watched; sorts and dedups by key.
+    fn clean(&self, mut logs: Vec<RawLog>, from: u64, to: u64) -> Result<Vec<RawLog>> {
+        if logs.iter().any(|l| l.removed) {
+            return Err(Error::Inconsistent(
+                "provider returned removed logs (reorg in progress)".into(),
+            ));
+        }
+        if let Some(l) = logs
+            .iter()
+            .find(|l| l.block_number < from || l.block_number > to)
+        {
+            return Err(Error::Inconsistent(format!(
+                "log from block {} outside requested range {from}..={to}",
+                l.block_number
+            )));
+        }
+        logs.retain(|l| self.shared.registry.accepts(l));
+        logs.sort_by_key(|l| (l.block_number, l.log_index));
+        logs.dedup_by_key(|l| (l.block_number, l.log_index));
+        Ok(logs)
+    }
+
+    fn emit(&self, events: Vec<crate::types::Event>, next: u64) {
+        self.shared.status.send_modify(|s| {
+            s.next_block = next;
+            s.synced = next > s.target;
+        });
+        for ev in events {
+            let _ = self.shared.notify.send(Notification::New(ev));
+        }
+    }
+
+    /// Walks back over stored blocks to the newest one still on the canonical chain,
+    /// deletes everything above it in one transaction and notifies subscribers.
+    async fn handle_reorg(&mut self) -> Result<()> {
+        let store = &self.shared.store;
+        let next = store.next_block()?;
+        let stored = store.blocks_desc(next)?;
+        let mut ancestor = None;
+        for (num, rec) in &stored {
+            let canonical = call(&*self.rpc, |r| r.header(BlockTag::Number(*num))).await?;
+            if canonical
+                .as_ref()
+                .is_some_and(|h: &BlockHeader| h.hash == rec.hash())
+            {
+                ancestor = Some(*num);
+                break;
+            }
+        }
+        let new_next = match ancestor {
+            Some(a) => a + 1,
+            None => {
+                let (start, pruned_to) = store.start_and_pruned()?;
+                if pruned_to <= start {
+                    start // every block since the start is known: the whole history was replaced
+                } else {
+                    return Err(Error::DeepReorg(
+                        stored.last().map(|s| s.0).unwrap_or(start),
+                    ));
+                }
+            }
+        };
+        let removed = store.rollback(&self.shared.registry, new_next, self.view)?;
+        warn!(
+            rolled_back_to = new_next,
+            from = next,
+            removed = removed.len(),
+            "chain reorganisation"
+        );
+        self.shared.status.send_modify(|s| {
+            s.next_block = new_next;
+            s.synced = false;
+        });
+        for ev in removed.into_iter().rev() {
+            let _ = self.shared.notify.send(Notification::Reverted(ev));
+        }
+        Ok(())
+    }
+}
+
+/// Calls the RPC, retrying transient failures (network errors, rate limits) with
+/// exponential backoff, so that one flaky call does not restart a whole sync step.
+async fn call<'a, T>(
+    rpc: &'a dyn Rpc,
+    f: impl Fn(&'a dyn Rpc) -> BoxFuture<'a, std::result::Result<T, RpcError>>,
+) -> std::result::Result<T, RpcError> {
+    let mut delay = Duration::from_millis(50);
+    let mut attempt = 1;
+    loop {
+        match f(rpc).await {
+            Err(e) if e.is_transient() && attempt < 10 => {
+                debug!(error = %e, attempt, "transient RPC error, retrying");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(5));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}

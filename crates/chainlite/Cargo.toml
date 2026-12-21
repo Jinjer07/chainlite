@@ -1,0 +1,29 @@
+[package]
+name = "chainlite"
+description = "Embedded EVM event indexer: blockchain data in your Rust app, one line in Cargo.toml, no server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords = ["ethereum", "evm", "indexer", "embedded", "blockchain"]
+categories = ["cryptography::cryptocurrencies", "database"]
+readme = "../../README.md"
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-dyn-abi.workspace = true
+alloy-json-abi.workspace = true
+redb.workspace = true
+postcard.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }
+tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,202 @@
+//! Public data types: events, notifications, finality and sync status.
+
+use std::fmt;
+
+use alloy_dyn_abi::DynSolValue;
+use alloy_primitives::{Address, B256, Bytes, I256, U256};
+
+/// Which blocks the synchroniser is allowed to index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Finality {
+    /// Index every block as soon as it appears. Reorgs are possible and are handled
+    /// (subscribers receive [`Notification::Reverted`]).
+    #[default]
+    Latest,
+    /// Index a block once it has `n` blocks on top of it.
+    Confirmations(u64),
+    /// Index only blocks the node reports as finalized. Reorgs cannot happen.
+    Finalized,
+}
+
+/// How settled an event is, computed from the chain head the synchroniser last saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Not finalized yet; `confirmations` blocks are on top of it.
+    Pending {
+        /// Number of blocks mined on top of the event's block.
+        confirmations: u64,
+    },
+    /// The block is finalized and can no longer be reorganised.
+    Finalized,
+}
+
+impl Status {
+    pub(crate) fn compute(block: u64, head: u64, finalized: Option<u64>) -> Self {
+        match finalized {
+            Some(f) if block <= f => Status::Finalized,
+            _ => Status::Pending {
+                confirmations: head.saturating_sub(block),
+            },
+        }
+    }
+}
+
+/// A block header, as much of it as ChainLite needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockHeader {
+    /// Block number.
+    pub number: u64,
+    /// Block hash.
+    pub hash: B256,
+    /// Parent block hash.
+    pub parent_hash: B256,
+    /// Unix timestamp, seconds.
+    pub timestamp: u64,
+}
+
+/// A raw log as returned by `eth_getLogs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawLog {
+    /// Emitting contract.
+    pub address: Address,
+    /// Topics; `topics[0]` is the event selector.
+    pub topics: Vec<B256>,
+    /// Non-indexed data.
+    pub data: Bytes,
+    /// Block number.
+    pub block_number: u64,
+    /// Block hash.
+    pub block_hash: B256,
+    /// Transaction hash.
+    pub tx_hash: B256,
+    /// Index of the log within the block.
+    pub log_index: u64,
+    /// Block timestamp, when the provider includes it.
+    pub block_timestamp: Option<u64>,
+    /// `true` if the node marked the log as removed by a reorg.
+    pub removed: bool,
+}
+
+/// A decoded event stored in the database.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Event {
+    /// Event name, e.g. `Transfer`.
+    pub name: String,
+    /// Contract that emitted it.
+    pub address: Address,
+    /// Block number.
+    pub block_number: u64,
+    /// Block hash.
+    pub block_hash: B256,
+    /// Block timestamp, when known.
+    pub block_timestamp: Option<u64>,
+    /// Transaction hash.
+    pub tx_hash: B256,
+    /// Index of the log within its block.
+    pub log_index: u64,
+    /// Decoded fields in declaration order.
+    pub fields: Vec<(String, DynSolValue)>,
+    /// Finality status at the moment the event was read.
+    pub status: Status,
+}
+
+impl Event {
+    /// Field value by name.
+    pub fn get(&self, field: &str) -> Option<&DynSolValue> {
+        self.fields.iter().find(|(n, _)| n == field).map(|(_, v)| v)
+    }
+
+    /// Field value as an address (`address` fields).
+    pub fn address_field(&self, field: &str) -> Option<Address> {
+        self.get(field)?.as_address()
+    }
+
+    /// Field value as an unsigned integer (`uintN` fields).
+    pub fn uint(&self, field: &str) -> Option<U256> {
+        self.get(field)?.as_uint().map(|(v, _)| v)
+    }
+
+    /// Field value as a signed integer (`intN` fields).
+    pub fn int(&self, field: &str) -> Option<I256> {
+        self.get(field)?.as_int().map(|(v, _)| v)
+    }
+
+    /// `(block_number, log_index)` — the event's unique, ordered key.
+    pub fn key(&self) -> (u64, u64) {
+        (self.block_number, self.log_index)
+    }
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}@{}:{} {} {{",
+            self.name, self.block_number, self.log_index, self.address
+        )?;
+        for (i, (name, value)) in self.fields.iter().enumerate() {
+            if i > 0 {
+                write!(f, ",")?;
+            }
+            write!(f, " {name}: ")?;
+            fmt_value(f, value)?;
+        }
+        write!(f, " }}")
+    }
+}
+
+pub(crate) fn fmt_value(f: &mut impl fmt::Write, v: &DynSolValue) -> fmt::Result {
+    match v {
+        DynSolValue::Address(a) => write!(f, "{a}"),
+        DynSolValue::Uint(u, _) => write!(f, "{u}"),
+        DynSolValue::Int(i, _) => write!(f, "{i}"),
+        DynSolValue::Bool(b) => write!(f, "{b}"),
+        DynSolValue::FixedBytes(w, size) => write!(f, "{}", Bytes::copy_from_slice(&w[..*size])),
+        DynSolValue::Bytes(b) => write!(f, "{}", Bytes::copy_from_slice(b)),
+        DynSolValue::String(s) => write!(f, "{s:?}"),
+        DynSolValue::Array(items) | DynSolValue::FixedArray(items) | DynSolValue::Tuple(items) => {
+            write!(f, "[")?;
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                fmt_value(f, it)?;
+            }
+            write!(f, "]")
+        }
+        other => write!(f, "{other:?}"),
+    }
+}
+
+/// What a [`Subscription`](crate::Subscription) yields.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Notification {
+    /// A new event was written to the database.
+    New(Event),
+    /// A previously delivered event was removed because its block was reorganised away.
+    Reverted(Event),
+}
+
+impl Notification {
+    /// The event inside, whatever the kind.
+    pub fn event(&self) -> &Event {
+        match self {
+            Notification::New(e) | Notification::Reverted(e) => e,
+        }
+    }
+}
+
+/// Progress of the background synchroniser.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncStatus {
+    /// Next block to be processed; everything below it is in the database.
+    pub next_block: u64,
+    /// Latest chain head seen.
+    pub head: u64,
+    /// Highest block allowed by the finality setting.
+    pub target: u64,
+    /// `true` when `next_block > target`.
+    pub synced: bool,
+    /// Last error, cleared after the next successful step.
+    pub last_error: Option<String>,
+}
