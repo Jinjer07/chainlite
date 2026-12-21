@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-12-21
+
 ### Changed
 - Faster `verify`: blocks are checked in a sliding window of 32 instead of waves of 8, so a
   slow block no longer holds up the rest. On a free Alchemy plan verified sync of USDC went
@@ -97,7 +99,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Jinjer07/chainlite/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Jinjer07/chainlite/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Jinjer07/chainlite/compare/v0.1.0-beta.1...v0.2.0
 [0.1.0-beta.1]: https://github.com/Jinjer07/chainlite/releases/tag/v0.1.0-beta.1

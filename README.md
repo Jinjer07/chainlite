@@ -240,7 +240,8 @@ one log is rejected. Run it yourself with `examples/verify_check.rs`.
 block that has watched events. For a busy contract such as USDC that is every block, so the
 speed is set by how many `eth_getBlockReceipts` calls the provider allows: a free Alchemy
 plan serves about one per second after a short burst, and verified sync of USDC ran at
-0.75–0.9 blocks/s there (100 blocks in 110–135 s; 235 s before this change). Up to 32 blocks are checked at once; `HttpRpc`
+0.75–0.9 blocks/s there (100 blocks in 110–135 s; 235 s before 0.3.1). Up to 32 blocks
+are checked at once; `HttpRpc`
 sends fewer requests at a time while the provider answers `429` and waits out short pauses
 rather than long backoffs, so the allowance stays in use. Contracts with sparse events are
 mostly checked by the bloom alone.

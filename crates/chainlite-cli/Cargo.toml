@@ -16,7 +16,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-chainlite = { path = "../chainlite", version = "=0.3.0", features = ["verify", "ws"] }
+chainlite = { path = "../chainlite", version = "=0.3.1", features = ["verify", "ws"] }
 clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true, features = ["signal"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

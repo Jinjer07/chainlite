@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "chainlite"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "chainlite-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chainlite",
  "clap",
