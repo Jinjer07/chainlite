@@ -223,8 +223,12 @@ impl ChainLite {
 async fn compact_online(shared: Arc<Shared>, mode: CompactMode) -> Result<CompactReport> {
     let gate = Arc::clone(&shared.store.gate).write_owned().await;
     tokio::task::spawn_blocking(move || {
-        let _gate = gate; // released only when compaction is over, even if the caller is gone
-        shared.store.compact_open(mode)
+        let report = shared.store.compact_open(mode);
+        // Drop our handle to the database before opening the gate: `shutdown` waits on the
+        // gate and promises the file is closed once it returns.
+        drop(shared);
+        drop(gate);
+        report
     })
     .await
     .map_err(|e| Error::Storage(format!("compaction task failed: {e}")))?
