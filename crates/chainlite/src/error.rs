@@ -90,6 +90,16 @@ pub enum Error {
     )]
     InUse,
 
+    /// Data from the RPC did not match the trusted block header (`verify` feature). Nothing
+    /// of this block was stored; the sync retries it.
+    #[error("verification failed at block {block}: {reason}")]
+    Verification {
+        /// Block number.
+        block: u64,
+        /// What did not match.
+        reason: String,
+    },
+
     /// The background synchroniser has stopped.
     #[error("synchronisation stopped")]
     Stopped,

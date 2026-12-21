@@ -41,6 +41,11 @@ enum Cmd {
         /// e.g. `30m`, `6h`, `1d`. Off by default.
         #[arg(long, value_parser = parse_interval)]
         compact_every: Option<std::time::Duration>,
+        /// Verify every block against headers from this trusted node, e.g. a local Helios
+        /// light client at `http://127.0.0.1:8545`. The `--rpc` node must support
+        /// `eth_getBlockReceipts`. Repeatable for fallbacks.
+        #[arg(long = "verify-rpc")]
+        verify_rpc: Vec<String>,
     },
     /// Query stored events (no network access).
     Query {
@@ -117,6 +122,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             finality,
             once,
             compact_every,
+            verify_rpc,
         } => {
             let mut b = ChainLite::open(db).finality(parse_finality(&finality)?);
             for url in rpc {
@@ -133,6 +139,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(every) = compact_every {
                 b = b.compact_every(every, CompactMode::Full);
+            }
+            for url in verify_rpc {
+                b = b.verify(url);
             }
             let db = b.start().await?;
             let mut sub = db.subscribe_all();
@@ -219,6 +228,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "finalized    {}",
                 s.finalized.map_or("-".into(), |f| f.to_string())
+            );
+            println!(
+                "verified     {}",
+                s.verified_from
+                    .map_or("no".into(), |b| format!("from block {b}"))
             );
         }
     }

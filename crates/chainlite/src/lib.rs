@@ -63,13 +63,19 @@ pub mod rpc;
 mod store;
 mod sync;
 mod types;
+#[cfg(feature = "verify")]
+#[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
+pub mod verify;
 
 pub use abi::FieldValue;
 pub use builder::{Builder, ChainLite, Subscription};
 pub use error::{Error, Result, RpcError};
 pub use query::Query;
 pub use store::{CompactMode, CompactReport, Stats};
-pub use types::{BlockHeader, Event, Finality, Notification, RawLog, Status, SyncStatus};
+pub use types::{
+    BlockHeader, BlockReceipt, Event, Finality, Notification, RawLog, ReceiptLog, Status,
+    SyncStatus,
+};
 
 pub use alloy_dyn_abi::DynSolValue;
-pub use alloy_primitives::{self as primitives, Address, B256, I256, U256, address, b256};
+pub use alloy_primitives::{self as primitives, Address, B256, Bytes, I256, U256, address, b256};

@@ -3,7 +3,7 @@
 use std::fmt;
 
 use alloy_dyn_abi::DynSolValue;
-use alloy_primitives::{Address, B256, Bytes, I256, U256};
+use alloy_primitives::{Address, B256, Bloom, Bytes, I256, U256};
 
 /// Which blocks the synchroniser is allowed to index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,6 +43,7 @@ impl Status {
 
 /// A block header, as much of it as ChainLite needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BlockHeader {
     /// Block number.
     pub number: u64,
@@ -52,6 +53,60 @@ pub struct BlockHeader {
     pub parent_hash: B256,
     /// Unix timestamp, seconds.
     pub timestamp: u64,
+    /// Root of the receipts trie (zero if the source did not provide it).
+    pub receipts_root: B256,
+    /// Bloom filter over all logs of the block (empty if the source did not provide it).
+    pub logs_bloom: Bloom,
+}
+
+impl BlockHeader {
+    /// A header without `receipts_root` and `logs_bloom`.
+    pub fn new(number: u64, hash: B256, parent_hash: B256, timestamp: u64) -> Self {
+        Self {
+            number,
+            hash,
+            parent_hash,
+            timestamp,
+            receipts_root: B256::ZERO,
+            logs_bloom: Bloom::ZERO,
+        }
+    }
+
+    /// Sets the fields used by verification.
+    pub fn with_receipts(mut self, receipts_root: B256, logs_bloom: Bloom) -> Self {
+        self.receipts_root = receipts_root;
+        self.logs_bloom = logs_bloom;
+        self
+    }
+}
+
+/// A transaction receipt as returned by `eth_getBlockReceipts`, reduced to the fields that
+/// make up the receipts trie. Used by the `verify` feature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockReceipt {
+    /// Transaction hash (not covered by the receipts root).
+    pub tx_hash: B256,
+    /// EIP-2718 transaction type (0 = legacy).
+    pub tx_type: u8,
+    /// `true` if the transaction succeeded.
+    pub success: bool,
+    /// Gas used by this and all previous transactions of the block.
+    pub cumulative_gas_used: u64,
+    /// Bloom filter of this receipt's logs.
+    pub logs_bloom: Bloom,
+    /// Logs in order.
+    pub logs: Vec<ReceiptLog>,
+}
+
+/// A log inside a [`BlockReceipt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiptLog {
+    /// Emitting contract.
+    pub address: Address,
+    /// Topics.
+    pub topics: Vec<B256>,
+    /// Data.
+    pub data: Bytes,
 }
 
 /// A raw log as returned by `eth_getLogs`.

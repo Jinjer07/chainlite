@@ -36,6 +36,8 @@ pub(crate) struct Syncer {
     ceiling: Option<u64>,
     successes_at_ceiling: u32,
     view: ChainView,
+    /// Source of trusted headers (`verify` feature); `None`: logs are taken on trust.
+    trusted: Option<Arc<dyn Rpc>>,
 }
 
 impl Syncer {
@@ -49,7 +51,15 @@ impl Syncer {
             ceiling: None,
             successes_at_ceiling: 0,
             view: ChainView::default(),
+            trusted: None,
         }
+    }
+
+    /// Verifies every block against headers from `trusted` before storing it.
+    #[cfg(feature = "verify")]
+    pub fn with_trusted(mut self, trusted: Arc<dyn Rpc>) -> Self {
+        self.trusted = Some(trusted);
+        self
     }
 
     pub async fn run(mut self) {
@@ -103,6 +113,11 @@ impl Syncer {
                     "the RPC does not report a finalized block; use Finality::Confirmations".into(),
                 )
             })?,
+        };
+        // Never get ahead of the trusted source: its headers are needed to verify a block.
+        let target = match &self.trusted {
+            Some(t) => target.min(call(&**t, |r| r.block_number()).await?),
+            None => target,
         };
         let view = ChainView { head, finalized };
         if view != self.view {
@@ -195,6 +210,7 @@ impl Syncer {
             )));
         }
         let logs = self.clean(logs, from, to)?;
+        self.verify(from, to, &logs, Some(&header)).await?;
         let n = logs.len();
         let events =
             self.shared
@@ -252,6 +268,7 @@ impl Syncer {
             )));
         }
         let logs = self.clean(logs, n, n)?;
+        self.verify(n, n, &logs, Some(&header)).await?;
         let events =
             self.shared
                 .store
@@ -259,6 +276,65 @@ impl Syncer {
         debug!(block = n, logs = events.len(), "followed");
         self.emit(events, n + 1);
         Ok(Step::Advanced)
+    }
+
+    /// Checks the cleaned logs of `from..=to` against trusted headers (no-op without a trusted
+    /// source). `header`, the RPC's header the batch is stored with, must match too.
+    async fn verify(
+        &self,
+        from: u64,
+        to: u64,
+        logs: &[RawLog],
+        header: Option<&BlockHeader>,
+    ) -> Result<()> {
+        let Some(trusted) = &self.trusted else {
+            return Ok(());
+        };
+        #[cfg(feature = "verify")]
+        {
+            const PARALLEL: u64 = 8;
+            let mut start = from;
+            while start <= to {
+                let end = to.min(start + PARALLEL - 1);
+                let mut set = tokio::task::JoinSet::new();
+                for b in start..=end {
+                    let lo = logs.partition_point(|l| l.block_number < b);
+                    let hi = logs.partition_point(|l| l.block_number <= b);
+                    let block_logs = logs[lo..hi].to_vec();
+                    let (trusted, rpc, shared) = (
+                        Arc::clone(trusted),
+                        Arc::clone(&self.rpc),
+                        Arc::clone(&self.shared),
+                    );
+                    set.spawn(async move {
+                        verify_block(b, &block_logs, &*trusted, &*rpc, &shared.registry).await
+                    });
+                }
+                while let Some(r) = set.join_next().await {
+                    let th = r.map_err(|e| Error::Inconsistent(format!("verify task: {e}")))??;
+                    if let Some(h) = header
+                        && h.number == th.number
+                        && h.hash != th.hash
+                    {
+                        return Err(Error::Verification {
+                            block: th.number,
+                            reason: format!(
+                                "the RPC's block hash {} differs from the trusted {}",
+                                h.hash, th.hash
+                            ),
+                        });
+                    }
+                }
+                start = end + 1;
+            }
+            debug!(from, to, "verified");
+            Ok(())
+        }
+        #[cfg(not(feature = "verify"))]
+        {
+            let _ = (trusted, from, to, logs, header);
+            Ok(())
+        }
     }
 
     /// Drops logs that are outside the range or not watched; sorts and dedups by key.
@@ -360,4 +436,39 @@ async fn call<'a, T>(
             other => return other,
         }
     }
+}
+
+/// Verifies one block; returns its trusted header.
+#[cfg(feature = "verify")]
+async fn verify_block(
+    b: u64,
+    logs: &[RawLog],
+    trusted: &dyn Rpc,
+    rpc: &dyn Rpc,
+    reg: &crate::abi::Registry,
+) -> Result<BlockHeader> {
+    let fail = |reason: String| Error::Verification { block: b, reason };
+    let th = call(trusted, |r| r.header(BlockTag::Number(b)))
+        .await?
+        .ok_or_else(|| Error::Inconsistent(format!("the trusted source has no block {b} yet")))?;
+    if th.number != b {
+        return Err(Error::Inconsistent(format!(
+            "trusted source returned block {} for {b}",
+            th.number
+        )));
+    }
+    if let Some(l) = logs.iter().find(|l| l.block_hash != th.hash) {
+        return Err(fail(format!(
+            "log {} has block hash {}, the trusted header {}",
+            l.log_index, l.block_hash, th.hash
+        )));
+    }
+    if logs.is_empty() && !crate::verify::may_contain_watched(&th, reg) {
+        return Ok(th); // the bloom proves there is nothing to miss
+    }
+    let receipts = call(rpc, |r| r.receipts(th.hash))
+        .await?
+        .ok_or_else(|| Error::Inconsistent(format!("the RPC has no receipts for block {b}")))?;
+    crate::verify::check_block(&th, &receipts, logs, reg).map_err(fail)?;
+    Ok(th)
 }

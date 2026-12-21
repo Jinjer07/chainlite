@@ -4,6 +4,25 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-21
+
+### Added
+- `verify` feature: every block is checked against a header from a trusted node (e.g. a
+  local Helios light client) before it is stored. Blocks with watched events: receipts
+  trie root vs `receiptsRoot`, and the events must equal the receipts' exactly. Other
+  blocks: `logsBloom` must rule out the watched pairs. Changed, added and hidden events are
+  rejected with `Error::Verification`; the sync retries the block.
+- `Builder::verify(url)` and `Builder::verify_with(client)`; `Stats::verified_from`.
+- `Rpc::receipts` (`eth_getBlockReceipts`); `BlockHeader` carries `receipts_root` and
+  `logs_bloom`; new `BlockReceipt` and `ReceiptLog` types.
+- `MockChain::tamper` / `untamper` to simulate a lying provider.
+- CLI: `chainlite sync --verify-rpc URL`; `stats` shows the verified range.
+
+### Changed
+- `BlockHeader` is `#[non_exhaustive]`; build it with `BlockHeader::new(..)`.
+- `Rpc` implementations outside the crate get a default `receipts` that reports the
+  method as unsupported (only needed with `verify`).
+
 ## [0.1.0-beta.1] — 2026-12-21
 
 First public pre-release. The API and the file format may still change before 0.2.
@@ -29,5 +48,6 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Jinjer07/chainlite/compare/v0.1.0-beta.1...v0.2.0
 [0.1.0-beta.1]: https://github.com/Jinjer07/chainlite/releases/tag/v0.1.0-beta.1

@@ -9,14 +9,15 @@ Docker or a separate service.
 
 > Think *SQLite for blockchain data*. Server indexers such as rindexer are the Postgres.
 
-> ⚠️ **Beta (0.1.0-beta.1).** The file format and API may still change. Data is not yet
-> verified against block headers — see the [roadmap](#roadmap).
+> **0.2:** with the `verify` feature, every stored log is checked against block headers
+> from a trusted light client, so a lying RPC provider cannot slip in a fake event —
+> see [Verification](#verification).
 
 ## Quick start
 
 ```toml
 [dependencies]
-chainlite = "0.1.0-beta.1"
+chainlite = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -50,7 +51,7 @@ async fn main() -> chainlite::Result<()> {
 
 No RPC at hand? `cargo run --example offline_demo` runs everything against an in-memory chain.
 
-## Features (v0.1)
+## Features
 
 - **One EVM network** (Ethereum, Base, Arbitrum, …) through any JSON-RPC URL; several URLs
   for fail-over.
@@ -99,7 +100,59 @@ chainlite sync  --db usdc.db --rpc $RPC --from-block 21000000 \
 chainlite query --db usdc.db --event Transfer --where to=0x28C6… --limit 20 --csv
 chainlite stats --db usdc.db
 chainlite compact --db usdc.db     # stop `sync` first; shrinks the file in place
+
+# verified sync: headers from a local Helios node (the CLI is built with `verify`)
+chainlite sync --db usdc.db --rpc $RPC --verify-rpc http://127.0.0.1:8545 --watch '…'
 ```
+
+## Verification
+
+An RPC provider can return events that never happened, change their values or leave some
+out, and an indexer that stores what it is given cannot tell. With the `verify` feature
+ChainLite checks every block before storing it:
+
+```toml
+chainlite = { version = "0.2", features = ["verify"] }
+```
+
+```rust,ignore
+let db = ChainLite::open("usdc.db")
+    .rpc("https://eth-mainnet.example/…")     // data: any provider
+    .verify("http://127.0.0.1:8545")          // headers: a local Helios light client
+    .watch(usdc, ["event Transfer(address indexed from, address indexed to, uint256 value)"])
+    .start()
+    .await?;
+```
+
+1. The **header** of each block comes from the trusted node — run
+   [Helios](https://github.com/a16z/helios), which checks headers against the beacon chain's
+   sync committee, so trusting it means trusting Ethereum consensus, not a company. The
+   provider's block hash must match it.
+2. If the block has events of a watched contract, all its **receipts** are fetched
+   (`eth_getBlockReceipts`) and their Merkle-Patricia trie root is recomputed; it must equal
+   the header's `receiptsRoot`. The watched events taken from those receipts must equal what
+   `eth_getLogs` returned — same count, contracts, topics, data and positions.
+3. If the provider says the block has none, the header's **`logsBloom`** must rule out every
+   watched (contract, event) pair; otherwise the receipts are checked as in 2, so a hidden
+   event is caught too.
+
+A block that fails is not stored: the sync reports `Error::Verification` in
+`status().last_error`, retries, and goes on once the data is right (for example after a
+fail-over to an honest URL). `stats().verified_from` tells from which block the file is
+verified; opening it without `verify` clears the mark.
+
+Checked on Ethereum mainnet (USDC, all transaction types up to EIP-7702): recomputed roots
+match every header, verified events match `eth_getLogs` exactly, and a single changed byte in
+one log is rejected. Run it yourself with `examples/verify_check.rs`.
+
+**Cost:** one header request to the trusted node per block, plus one receipts download per
+block that has watched events — for a busy contract such as USDC that is every block, which
+is slow on free provider plans (0.5–3 s per block on a free Alchemy plan in our runs). Contracts with
+sparse events are mostly checked by the bloom alone.
+
+**Not covered:** the transaction hash of an event (it is not part of the receipts trie);
+blocks before Byzantium (2017), whose receipts carry no status; `eth_getBlockReceipts` must
+be supported by the provider.
 
 ## How it works
 
@@ -141,11 +194,11 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 | cryo       | ✓ | ✓ (files, batch) | ✗ |
 | chaindexing| ✓ | ✗ (Postgres) | ✗ |
 | Helios     | ✓ | ✓ | ✓ (but stores/searches nothing) |
-| **ChainLite** | ✓ | ✓ (one file) | planned in v0.2 |
+| **ChainLite** | ✓ | ✓ (one file) | ✓ (`verify` feature) |
 
 ## Limitations
 
-- Trusts the RPC provider (verification comes in v0.2).
+- Without the `verify` feature, trusts the RPC provider.
 - One network per file; the watched contracts are fixed when the file is created
   (changing them requires a new file).
 - Reorgs deeper than the stored history (128 recent blocks) stop the sync with
@@ -154,8 +207,7 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 
 ## Roadmap
 
-- **v0.2** — verification: Helios-verified headers, receipts trie vs `receiptsRoot`,
-  `logsBloom` skipping; feature flag `verify`; "lying RPC" demo.
+- **v0.2** ✓ — verification against trusted headers (`verify` feature).
 - **v0.3** — several networks per file, derived tables (e.g. balances), CSV/Parquet export,
   typed events via alloy's `sol!`.
 

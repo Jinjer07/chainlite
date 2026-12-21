@@ -262,6 +262,14 @@ pub struct Builder {
     max_range: u64,
     reorg_window: u64,
     compact_every: Option<(Duration, CompactMode)>,
+    #[cfg(feature = "verify")]
+    trusted: Option<Trusted>,
+}
+
+#[cfg(feature = "verify")]
+enum Trusted {
+    Urls(Vec<String>),
+    Client(Arc<dyn Rpc>),
 }
 
 impl std::fmt::Debug for Builder {
@@ -291,6 +299,8 @@ impl Builder {
             max_range: 50_000,
             reorg_window: 64,
             compact_every: None,
+            #[cfg(feature = "verify")]
+            trusted: None,
         }
     }
 
@@ -383,6 +393,33 @@ impl Builder {
         self
     }
 
+    /// Verifies every block before storing it, against headers from a trusted node at `url`
+    /// — a local [Helios](https://github.com/a16z/helios) light client, for example
+    /// `http://127.0.0.1:8545`. Logs of watched contracts are checked against the block's
+    /// `receiptsRoot` (so the RPC must support `eth_getBlockReceipts`); blocks without them
+    /// against `logsBloom`. A block that does not match is not stored and the sync reports
+    /// [`Error::Verification`] in [`SyncStatus::last_error`] and retries it.
+    ///
+    /// Costs one header request to the trusted node per block, and a receipts download for
+    /// each block with watched logs. Repeat to add fallback URLs.
+    #[cfg(feature = "verify")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
+    pub fn verify(mut self, url: impl Into<String>) -> Self {
+        match &mut self.trusted {
+            Some(Trusted::Urls(urls)) => urls.push(url.into()),
+            _ => self.trusted = Some(Trusted::Urls(vec![url.into()])),
+        }
+        self
+    }
+
+    /// Like [`verify`](Self::verify) with a custom client for the trusted headers.
+    #[cfg(feature = "verify")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "verify")))]
+    pub fn verify_with(mut self, client: impl Rpc) -> Self {
+        self.trusted = Some(Trusted::Client(Arc::new(client)));
+        self
+    }
+
     /// Opens the file, checks it matches the network and the configuration, and starts the
     /// background synchroniser. Returns as soon as the file is ready to be queried.
     pub async fn start(self) -> Result<ChainLite> {
@@ -392,6 +429,21 @@ impl Builder {
             None => Arc::new(HttpRpc::new(self.urls)?),
         };
         let chain_id = retry(|| rpc.chain_id()).await?;
+        #[cfg(feature = "verify")]
+        let trusted: Option<Arc<dyn Rpc>> = match self.trusted {
+            None => None,
+            Some(Trusted::Client(c)) => Some(c),
+            Some(Trusted::Urls(urls)) => Some(Arc::new(HttpRpc::new(urls)?)),
+        };
+        #[cfg(feature = "verify")]
+        if let Some(t) = &trusted {
+            let trusted_chain = retry(|| t.chain_id()).await?;
+            if trusted_chain != chain_id {
+                return Err(Error::Config(format!(
+                    "the trusted node is on chain {trusted_chain}, the RPC on {chain_id}"
+                )));
+            }
+        }
         let store = Store::open(&self.path)?;
         match store.meta()? {
             Some(meta) => {
@@ -417,6 +469,16 @@ impl Builder {
                 info!(from_block = start, chain_id, "created new database");
             }
         }
+        #[cfg(feature = "verify")]
+        let verifying = trusted.is_some();
+        #[cfg(not(feature = "verify"))]
+        let verifying = false;
+        if let Some(from) = store.set_verifying(verifying)? {
+            info!(
+                verified_from = from,
+                "verifying blocks against trusted headers"
+            );
+        }
         let next_block = store.next_block()?;
         let (notify, _) = broadcast::channel(4096);
         let (status, _) = watch::channel(SyncStatus {
@@ -437,7 +499,13 @@ impl Builder {
             max_range: self.max_range,
             reorg_window: self.reorg_window,
         };
-        let syncer = Syncer::new(shared.clone(), rpc, cfg).run();
+        let syncer = Syncer::new(shared.clone(), rpc, cfg);
+        #[cfg(feature = "verify")]
+        let syncer = match trusted {
+            Some(t) => syncer.with_trusted(t),
+            None => syncer,
+        };
+        let syncer = syncer.run();
         let task = match self.compact_every {
             None => tokio::spawn(syncer),
             Some((every, mode)) => {

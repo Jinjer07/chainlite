@@ -21,14 +21,15 @@
 //! # Ok(()) }
 //! ```
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bloom, BloomInput, Bytes, U256, keccak256};
 
 use crate::error::RpcError;
 use crate::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
-use crate::types::{BlockHeader, RawLog};
+use crate::types::{BlockHeader, BlockReceipt, RawLog, ReceiptLog};
 
 /// A log to put into a mined block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,6 +78,7 @@ struct State {
     max_range: Option<u64>,
     max_logs: Option<usize>,
     fail_every: Option<u64>,
+    tampered: HashMap<(u64, u64), Option<Bytes>>,
     calls: u64,
     latency: Duration,
 }
@@ -99,6 +101,7 @@ impl MockChain {
                 max_range: None,
                 max_logs: None,
                 fail_every: None,
+                tampered: HashMap::new(),
                 calls: 0,
                 latency: Duration::ZERO,
             })),
@@ -125,12 +128,18 @@ impl MockChain {
         seed.extend_from_slice(&number.to_be_bytes());
         seed.extend_from_slice(&s.fork.to_be_bytes());
         seed.extend_from_slice(parent_hash.as_slice());
-        let header = BlockHeader {
-            number,
-            hash: keccak256(&seed),
-            parent_hash,
-            timestamp: 1_700_000_000 + number * 12,
-        };
+        let hash = keccak256(&seed);
+        let receipts = receipts_of(hash, &logs);
+        let mut bloom = Bloom::ZERO;
+        for r in &receipts {
+            bloom |= r.logs_bloom;
+        }
+        #[cfg(feature = "verify")]
+        let root = crate::verify::receipts_root(&receipts).expect("mock receipts are type 2");
+        #[cfg(not(feature = "verify"))]
+        let root = B256::ZERO;
+        let header = BlockHeader::new(number, hash, parent_hash, 1_700_000_000 + number * 12)
+            .with_receipts(root, bloom);
         s.blocks.push(MockBlock { header, logs });
         number
     }
@@ -176,6 +185,18 @@ impl MockChain {
         self.lock().latency = latency;
     }
 
+    /// Makes this RPC lie about log `log_index` of block `block`, in both `eth_getLogs` and
+    /// `eth_getBlockReceipts`: `Some(data)` replaces its data, `None` hides the log. Headers
+    /// stay honest, so a clone of the chain used as the trusted source exposes the lie.
+    pub fn tamper(&self, block: u64, log_index: u64, data: Option<Bytes>) {
+        self.lock().tampered.insert((block, log_index), data);
+    }
+
+    /// Undoes [`tamper`](Self::tamper).
+    pub fn untamper(&self) {
+        self.lock().tampered.clear();
+    }
+
     /// Number of RPC calls served so far.
     pub fn calls(&self) -> u64 {
         self.lock().calls
@@ -198,15 +219,13 @@ impl MockChain {
                 if !filter.matches(&l.address, &l.topics) {
                     continue;
                 }
-                let mut seed = b.header.hash.to_vec();
-                seed.extend_from_slice(&(i as u64).to_be_bytes());
                 out.push(RawLog {
                     address: l.address,
                     topics: l.topics.clone(),
                     data: l.data.clone(),
                     block_number: b.header.number,
                     block_hash: b.header.hash,
-                    tx_hash: keccak256(&seed),
+                    tx_hash: tx_hash(b.header.hash, i as u64),
                     log_index: i as u64,
                     block_timestamp: None,
                     removed: false,
@@ -214,6 +233,25 @@ impl MockChain {
             }
         }
         out
+    }
+
+    /// The block's logs with tampering applied, paired with their original index.
+    fn served_logs(&self, block: &MockBlock) -> Vec<(u64, MockLog)> {
+        let s = self.lock();
+        block
+            .logs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let mut l = l.clone();
+                match s.tampered.get(&(block.header.number, i as u64)) {
+                    None => {}
+                    Some(None) => return None,
+                    Some(Some(data)) => l.data = data.clone(),
+                }
+                Some((i as u64, l))
+            })
+            .collect()
     }
 
     async fn enter(&self) -> Result<(), RpcError> {
@@ -235,6 +273,38 @@ impl MockChain {
             None => Ok(()),
         }
     }
+}
+
+fn tx_hash(block_hash: B256, index: u64) -> B256 {
+    let mut seed = block_hash.to_vec();
+    seed.extend_from_slice(&index.to_be_bytes());
+    keccak256(&seed)
+}
+
+/// One type-2 transaction per log.
+fn receipts_of(block_hash: B256, logs: &[MockLog]) -> Vec<BlockReceipt> {
+    logs.iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let mut bloom = Bloom::ZERO;
+            bloom.accrue(BloomInput::Raw(l.address.as_slice()));
+            for t in &l.topics {
+                bloom.accrue(BloomInput::Raw(t.as_slice()));
+            }
+            BlockReceipt {
+                tx_hash: tx_hash(block_hash, i as u64),
+                tx_type: 2,
+                success: true,
+                cumulative_gas_used: 50_000 * (i as u64 + 1),
+                logs_bloom: bloom,
+                logs: vec![ReceiptLog {
+                    address: l.address,
+                    topics: l.topics.clone(),
+                    data: l.data.clone(),
+                }],
+            }
+        })
+        .collect()
 }
 
 impl Rpc for MockChain {
@@ -298,13 +368,50 @@ impl Rpc for MockChain {
                     "block range is limited to {max}"
                 )));
             }
-            let logs = self.logs_direct(filter);
+            let mut logs = self.logs_direct(filter);
+            {
+                let s = self.lock();
+                if !s.tampered.is_empty() {
+                    logs.retain_mut(|l| match s.tampered.get(&(l.block_number, l.log_index)) {
+                        None => true,
+                        Some(None) => false,
+                        Some(Some(data)) => {
+                            l.data = data.clone();
+                            true
+                        }
+                    });
+                }
+            }
             if max_logs.is_some_and(|m| logs.len() > m) {
                 return Err(RpcError::TooManyResults(
                     "query returned more than the limit".into(),
                 ));
             }
             Ok(logs)
+        })
+    }
+
+    fn receipts(
+        &self,
+        block_hash: B256,
+    ) -> BoxFuture<'_, Result<Option<Vec<BlockReceipt>>, RpcError>> {
+        Box::pin(async move {
+            self.enter().await?;
+            let block = {
+                let s = self.lock();
+                s.blocks
+                    .iter()
+                    .find(|b| b.header.hash == block_hash)
+                    .cloned()
+            };
+            let Some(block) = block else { return Ok(None) };
+            // A lying node serves receipts consistent with its lies.
+            let logs: Vec<MockLog> = self
+                .served_logs(&block)
+                .into_iter()
+                .map(|(_, l)| l)
+                .collect();
+            Ok(Some(receipts_of(block_hash, &logs)))
         })
     }
 }

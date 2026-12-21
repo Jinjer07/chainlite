@@ -10,6 +10,16 @@ keywords = ["ethereum", "evm", "indexer", "embedded", "blockchain"]
 categories = ["cryptography::cryptocurrencies", "database"]
 readme = "../../README.md"
 
+[features]
+default = []
+# Verify every stored log against a trusted block header (e.g. from a local Helios node):
+# receipts are checked against `receiptsRoot`, blocks without logs against `logsBloom`.
+verify = ["dep:alloy-consensus"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 alloy-primitives.workspace = true
 alloy-dyn-abi.workspace = true
@@ -22,8 +32,14 @@ reqwest.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+alloy-consensus = { version = "1.5", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }
 tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+
+[[example]]
+name = "verify_check"
+required-features = ["verify"]

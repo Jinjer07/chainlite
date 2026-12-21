@@ -47,6 +47,8 @@ mod meta_key {
     pub const FINALIZED: &str = "finalized";
     pub const PRUNED_TO: &str = "pruned_to";
     pub const START_BLOCK: &str = "start_block";
+    /// Every event at or above this block was verified against a trusted header.
+    pub const VERIFIED_FROM: &str = "verified_from";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +167,9 @@ pub struct Stats {
     pub head: u64,
     /// Finalized block last seen, if the node reports one.
     pub finalized: Option<u64>,
+    /// Every event at or above this block was verified against a trusted block header
+    /// (`verify` feature). `None`: the latest sync did not verify.
+    pub verified_from: Option<u64>,
 }
 
 pub(crate) struct Store {
@@ -414,7 +419,36 @@ impl Store {
             next_block: meta.next_block,
             head: view.head,
             finalized: view.finalized,
+            verified_from: self.meta_u64(meta_key::VERIFIED_FROM)?,
         })
+    }
+
+    /// Records whether the sync that is starting verifies: keeps or sets `verified_from`
+    /// (to the next block) when it does, clears it when it does not.
+    pub fn set_verifying(&self, verifying: bool) -> Result<Option<u64>> {
+        let current = self.meta_u64(meta_key::VERIFIED_FROM)?;
+        let new = match (verifying, current) {
+            (true, Some(v)) => Some(v),
+            (true, None) => Some(self.next_block()?),
+            (false, _) => None,
+        };
+        if new != current {
+            let db = self.db();
+            let txn = db.begin_write()?;
+            {
+                let mut meta = txn.open_table(META)?;
+                match new {
+                    Some(v) => {
+                        meta.insert(meta_key::VERIFIED_FROM, u64_bytes(v).as_slice())?;
+                    }
+                    None => {
+                        meta.remove(meta_key::VERIFIED_FROM)?;
+                    }
+                }
+            }
+            txn.commit()?;
+        }
+        Ok(new)
     }
 
     /// Writes logs, headers, index entries and the new cursor atomically.
@@ -567,6 +601,14 @@ impl Store {
                 }
             }
             blocks.retain_in(new_next.., |_, _| false)?;
+            // Blocks below `verified_from` that are synced again are verified this time.
+            let verified = meta
+                .get(meta_key::VERIFIED_FROM)?
+                .map(|v| bytes_u64(v.value()))
+                .transpose()?;
+            if verified.is_some_and(|v| v > new_next) {
+                meta.insert(meta_key::VERIFIED_FROM, u64_bytes(new_next).as_slice())?;
+            }
             meta.insert(meta_key::NEXT_BLOCK, u64_bytes(new_next).as_slice())?;
             write_view(&mut meta, view)?;
         }

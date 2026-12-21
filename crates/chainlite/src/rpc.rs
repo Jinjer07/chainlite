@@ -10,14 +10,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256, Bytes, U64};
+use alloy_primitives::{Address, B256, Bloom, Bytes, U64};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::error::{Error, Result, RpcError};
-use crate::types::{BlockHeader, RawLog};
+use crate::types::{BlockHeader, BlockReceipt, RawLog, ReceiptLog};
 
 /// Boxed future returned by [`Rpc`] methods (keeps the trait object-safe).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -76,6 +76,20 @@ pub trait Rpc: Send + Sync + 'static {
     fn header(&self, tag: BlockTag) -> BoxFuture<'_, Result<Option<BlockHeader>, RpcError>>;
     /// `eth_getLogs`.
     fn logs<'a>(&'a self, filter: &'a LogFilter) -> BoxFuture<'a, Result<Vec<RawLog>, RpcError>>;
+    /// `eth_getBlockReceipts(hash)`: every receipt of the block, in order; `None` if the block
+    /// is unknown. Only needed with the `verify` feature; the default reports it unsupported.
+    fn receipts(
+        &self,
+        block_hash: B256,
+    ) -> BoxFuture<'_, Result<Option<Vec<BlockReceipt>>, RpcError>> {
+        let _ = block_hash;
+        Box::pin(async {
+            Err(RpcError::Server {
+                code: -32601,
+                message: "eth_getBlockReceipts is not supported by this client".into(),
+            })
+        })
+    }
 }
 
 /// JSON-RPC over HTTP(S) with retries, exponential backoff and fail-over between URLs.
@@ -247,6 +261,54 @@ struct JsonHeader {
     hash: B256,
     parent_hash: B256,
     timestamp: U64,
+    #[serde(default)]
+    receipts_root: B256,
+    #[serde(default)]
+    logs_bloom: Bloom,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonReceipt {
+    transaction_hash: B256,
+    #[serde(rename = "type", default)]
+    tx_type: Option<U64>,
+    status: Option<U64>,
+    cumulative_gas_used: U64,
+    logs_bloom: Bloom,
+    logs: Vec<JsonReceiptLog>,
+}
+
+#[derive(Deserialize)]
+struct JsonReceiptLog {
+    address: Address,
+    topics: Vec<B256>,
+    data: Bytes,
+}
+
+impl TryFrom<JsonReceipt> for BlockReceipt {
+    type Error = RpcError;
+    fn try_from(r: JsonReceipt) -> Result<Self, RpcError> {
+        let status = r.status.ok_or_else(|| {
+            RpcError::InvalidResponse("receipt without status (pre-Byzantium block?)".into())
+        })?;
+        Ok(BlockReceipt {
+            tx_hash: r.transaction_hash,
+            tx_type: r.tx_type.map_or(0, |t| t.to::<u8>()),
+            success: status == U64::from(1),
+            cumulative_gas_used: r.cumulative_gas_used.to(),
+            logs_bloom: r.logs_bloom,
+            logs: r
+                .logs
+                .into_iter()
+                .map(|l| ReceiptLog {
+                    address: l.address,
+                    topics: l.topics,
+                    data: l.data,
+                })
+                .collect(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -308,12 +370,23 @@ impl Rpc for HttpRpc {
             let h: Option<JsonHeader> = self
                 .call("eth_getBlockByNumber", json!([tag, false]))
                 .await?;
-            Ok(h.map(|h| BlockHeader {
-                number: h.number.to(),
-                hash: h.hash,
-                parent_hash: h.parent_hash,
-                timestamp: h.timestamp.to(),
+            Ok(h.map(|h| {
+                BlockHeader::new(h.number.to(), h.hash, h.parent_hash, h.timestamp.to())
+                    .with_receipts(h.receipts_root, h.logs_bloom)
             }))
+        })
+    }
+
+    fn receipts(
+        &self,
+        block_hash: B256,
+    ) -> BoxFuture<'_, Result<Option<Vec<BlockReceipt>>, RpcError>> {
+        Box::pin(async move {
+            let r: Option<Vec<JsonReceipt>> = self
+                .call("eth_getBlockReceipts", json!([block_hash]))
+                .await?;
+            r.map(|r| r.into_iter().map(BlockReceipt::try_from).collect())
+                .transpose()
         })
     }
 

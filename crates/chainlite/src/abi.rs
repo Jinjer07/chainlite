@@ -239,6 +239,12 @@ impl Registry {
     }
 
     /// Whether a log belongs to a watched (contract, event) pair.
+    /// Watched (contract, event selector) pairs.
+    #[cfg_attr(not(feature = "verify"), allow(dead_code))]
+    pub fn pairs(&self) -> impl Iterator<Item = (Address, B256)> + '_ {
+        self.pairs.iter().copied()
+    }
+
     pub fn accepts(&self, log: &RawLog) -> bool {
         log.topics
             .first()
