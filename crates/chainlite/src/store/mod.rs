@@ -906,6 +906,8 @@ fn write_logs(
             log_index: i,
             fields,
             status: Status::compute(b, view.head, view.finalized),
+            topics: log.topics.clone(),
+            data: log.data.clone(),
         });
     }
     Ok(out)
@@ -942,5 +944,7 @@ fn build_event(
         log_index: i,
         fields,
         status: Status::compute(b, view.head, view.finalized),
+        topics,
+        data: stored.data.into(),
     })
 }

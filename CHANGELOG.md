@@ -13,11 +13,19 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - `Builder::drop_unwatched` deletes the events of contracts and events left out of the
   configuration.
 - CLI: `sync --new-from BLOCK`, `sync --drop-unwatched`; `stats` shows history still loading.
+- Typed events: `chainlite::sol!` declares events as Rust types (alloy's `sol!` with
+  `#[sol(abi)]`, no extra dependency). `Builder::watch_event::<E>` and
+  `watch_event_from::<E>`; `ChainLite::events_of::<E>()` returns `Typed<E>` values that
+  dereference to the event; `ChainLite::subscribe_to::<E>()`; `Event::decode::<E>()` and
+  `Event::typed::<E>()`. Works on files watching short signatures too.
+- `Event::topics` and `Event::data`: the raw log.
+- `Error::Decode`.
 
 ### Changed
 - **Breaking:** `Error::ConfigMismatch` is replaced by `Error::Unwatched(names)`, returned
   only when watched events are left out. Adding watches no longer fails.
-- `Stats` and `SyncStatus` have new fields.
+- `Stats`, `SyncStatus` and `Event` have new fields; `Notification` is generic
+  (`Notification<T = Event>`).
 - Files with history still loading should not be opened by ChainLite 0.2 or older: it
   would not finish loading it.
 

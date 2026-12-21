@@ -4,6 +4,9 @@ use std::fmt;
 
 use alloy_dyn_abi::DynSolValue;
 use alloy_primitives::{Address, B256, Bloom, Bytes, I256, U256};
+use alloy_sol_types::{JsonAbiExt, SolEvent};
+
+use crate::error::{Error, Result};
 
 /// Which blocks the synchroniser is allowed to index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,9 +156,40 @@ pub struct Event {
     pub fields: Vec<(String, DynSolValue)>,
     /// Finality status at the moment the event was read.
     pub status: Status,
+    /// The raw log topics (the first one is the event selector).
+    pub topics: Vec<B256>,
+    /// The raw, ABI-encoded non-indexed fields.
+    pub data: Bytes,
 }
 
 impl Event {
+    /// Decodes the raw log as the [`sol!`](crate::sol)-declared event `E`.
+    pub fn decode<E: SolEvent>(&self) -> Result<E> {
+        if self.topics.first() != Some(&E::SIGNATURE_HASH) {
+            return Err(Error::Decode(format!(
+                "log {:?} is not a {}",
+                self.key(),
+                E::SIGNATURE
+            )));
+        }
+        E::decode_raw_log(self.topics.iter().copied(), &self.data)
+            .map_err(|e| Error::Decode(format!("log {:?} as {}: {e}", self.key(), E::SIGNATURE)))
+    }
+
+    /// The event as a [`Typed`] value of the [`sol!`](crate::sol)-declared event `E`.
+    pub fn typed<E: SolEvent>(&self) -> Result<Typed<E>> {
+        Ok(Typed {
+            data: self.decode()?,
+            address: self.address,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            block_timestamp: self.block_timestamp,
+            tx_hash: self.tx_hash,
+            log_index: self.log_index,
+            status: self.status,
+        })
+    }
+
     /// Field value by name.
     pub fn get(&self, field: &str) -> Option<&DynSolValue> {
         self.fields.iter().find(|(n, _)| n == field).map(|(_, v)| v)
@@ -225,19 +259,81 @@ pub(crate) fn fmt_value(f: &mut impl fmt::Write, v: &DynSolValue) -> fmt::Result
 
 /// What a [`Subscription`](crate::Subscription) yields.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Notification {
+pub enum Notification<T = Event> {
     /// A new event was written to the database.
-    New(Event),
+    New(T),
     /// A previously delivered event was removed because its block was reorganised away.
-    Reverted(Event),
+    Reverted(T),
 }
 
-impl Notification {
+impl<T> Notification<T> {
     /// The event inside, whatever the kind.
-    pub fn event(&self) -> &Event {
+    pub fn event(&self) -> &T {
         match self {
             Notification::New(e) | Notification::Reverted(e) => e,
         }
+    }
+
+    /// Converts the event inside, keeping the kind.
+    pub fn try_map<U, E>(
+        self,
+        f: impl FnOnce(T) -> std::result::Result<U, E>,
+    ) -> std::result::Result<Notification<U>, E> {
+        Ok(match self {
+            Notification::New(e) => Notification::New(f(e)?),
+            Notification::Reverted(e) => Notification::Reverted(f(e)?),
+        })
+    }
+}
+
+/// An event declared with [`sol!`](crate::sol), usable with [`Builder::watch_event`],
+/// [`ChainLite::events_of`] and [`ChainLite::subscribe_to`].
+///
+/// [`Builder::watch_event`]: crate::Builder::watch_event
+/// [`ChainLite::events_of`]: crate::ChainLite::events_of
+/// [`ChainLite::subscribe_to`]: crate::ChainLite::subscribe_to
+pub trait TypedEvent: SolEvent + JsonAbiExt<Abi = alloy_json_abi::Event> {
+    /// The full Solidity declaration, with parameter names and `indexed` flags.
+    fn declaration() -> String {
+        Self::abi().full_signature()
+    }
+}
+
+impl<E: SolEvent + JsonAbiExt<Abi = alloy_json_abi::Event>> TypedEvent for E {}
+
+/// A stored event decoded as the [`sol!`](crate::sol)-declared type `E`, with where it
+/// happened. Dereferences to `E`, so its fields read directly: `transfer.value`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Typed<E> {
+    /// The decoded event.
+    pub data: E,
+    /// Contract that emitted it.
+    pub address: Address,
+    /// Block number.
+    pub block_number: u64,
+    /// Block hash.
+    pub block_hash: B256,
+    /// Block timestamp, when known.
+    pub block_timestamp: Option<u64>,
+    /// Transaction hash.
+    pub tx_hash: B256,
+    /// Index of the log within its block.
+    pub log_index: u64,
+    /// Finality status at the moment the event was read.
+    pub status: Status,
+}
+
+impl<E> Typed<E> {
+    /// `(block_number, log_index)`: unique per chain, the order of events.
+    pub fn key(&self) -> (u64, u64) {
+        (self.block_number, self.log_index)
+    }
+}
+
+impl<E> std::ops::Deref for Typed<E> {
+    type Target = E;
+    fn deref(&self) -> &E {
+        &self.data
     }
 }
 

@@ -66,6 +66,20 @@ impl EventSpec {
             .and_then(|i| u8::try_from(i).ok())
     }
 
+    /// Name of the parameter at `field`.
+    pub fn field_name(&self, field: u8) -> Option<&str> {
+        self.event
+            .inputs
+            .get(usize::from(field))
+            .map(|p| p.name.as_str())
+    }
+
+    /// The `indexed` flag of every parameter, if the signature states them.
+    pub fn indexed_flags(&self) -> Option<Vec<bool>> {
+        self.explicit_indexed
+            .then(|| self.event.inputs.iter().map(|p| p.indexed).collect())
+    }
+
     pub fn canonical(&self) -> String {
         let params: Vec<String> = self
             .event

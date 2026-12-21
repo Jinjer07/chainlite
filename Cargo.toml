@@ -13,6 +13,7 @@ repository = "https://github.com/Jinjer07/chainlite"
 alloy-primitives = { version = "1.8", features = ["serde"] }
 alloy-dyn-abi = "1.8"
 alloy-json-abi = "1.8"
+alloy-sol-types = { version = "1.8", features = ["json"] }
 redb = "5"
 postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }

@@ -13,11 +13,11 @@ use tracing::{info, warn};
 
 use crate::abi::{EventSpec, Registry, WatchSpec};
 use crate::error::{Error, Result, RpcError};
-use crate::query::Query;
+use crate::query::{Query, TypedQuery};
 use crate::rpc::{HttpRpc, Rpc};
 use crate::store::{BackfillJob, CompactMode, CompactReport, Meta, Stats, Store};
 use crate::sync::{SyncConfig, Syncer};
-use crate::types::{Finality, Notification, SyncStatus};
+use crate::types::{Finality, Notification, SyncStatus, Typed, TypedEvent};
 
 /// State shared by the handle, the queries and the background synchroniser.
 pub(crate) struct Shared {
@@ -137,11 +137,20 @@ impl ChainLite {
         Query::new(self.shared(), None)
     }
 
+    /// Queries stored events of the [`sol!`](crate::sol)-declared type `E`; results are
+    /// [`Typed<E>`](Typed), whose fields read directly (`t.value`). Fails with
+    /// [`Error::UnknownEvent`] if `E` is not watched, and with [`Error::Config`] if the file
+    /// watches it with other `indexed` parameters.
+    pub fn events_of<E: TypedEvent>(&self) -> TypedQuery<'_, E> {
+        TypedQuery::new(self.shared())
+    }
+
     /// Receives events named `name` as they are written, and their reverts on reorgs.
     pub fn subscribe(&self, name: &str) -> Subscription {
         Subscription {
             rx: self.shared().notify.subscribe(),
             name: Some(name.to_string()),
+            selector: None,
         }
     }
 
@@ -150,6 +159,20 @@ impl ChainLite {
         Subscription {
             rx: self.shared().notify.subscribe(),
             name: None,
+            selector: None,
+        }
+    }
+
+    /// Receives events of the [`sol!`](crate::sol)-declared type `E` as they are written, and
+    /// their reverts on reorgs.
+    pub fn subscribe_to<E: TypedEvent>(&self) -> TypedSubscription<E> {
+        TypedSubscription {
+            inner: Subscription {
+                rx: self.shared().notify.subscribe(),
+                name: None,
+                selector: Some(E::SIGNATURE_HASH),
+            },
+            _event: std::marker::PhantomData,
         }
     }
 
@@ -348,6 +371,35 @@ impl Builder {
             }),
         }
         self
+    }
+
+    /// Watches the [`sol!`](crate::sol)-declared event `E` of a contract. Same as
+    /// [`watch`](Self::watch) with `E`'s full Solidity declaration.
+    ///
+    /// ```no_run
+    /// # async fn run() -> chainlite::Result<()> {
+    /// chainlite::sol! {
+    ///     event Transfer(address indexed from, address indexed to, uint256 value);
+    /// }
+    /// let usdc = chainlite::address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    /// let db = chainlite::ChainLite::open("usdc.db")
+    ///     .rpc("https://eth.example")
+    ///     .watch_event::<Transfer>(usdc)
+    ///     .start()
+    ///     .await?;
+    /// for t in db.events_of::<Transfer>().limit(10).all()? {
+    ///     println!("{} -> {}: {}", t.from, t.to, t.value);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn watch_event<E: TypedEvent>(self, address: Address) -> Self {
+        self.watch(address, [E::declaration()])
+    }
+
+    /// [`watch_event`](Self::watch_event) with the history start of
+    /// [`watch_from`](Self::watch_from).
+    pub fn watch_event_from<E: TypedEvent>(self, address: Address, block: u64) -> Self {
+        self.watch_from(address, [E::declaration()], block)
     }
 
     /// Like [`watch`](Self::watch), and if this contract's events are new to an existing file,
@@ -697,13 +749,16 @@ where
 pub struct Subscription {
     rx: broadcast::Receiver<Notification>,
     name: Option<String>,
+    selector: Option<B256>,
 }
 
 impl Subscription {
     fn wants(&self, n: &Notification) -> bool {
-        self.name
-            .as_deref()
-            .is_none_or(|name| n.event().name == name)
+        let ev = n.event();
+        self.name.as_deref().is_none_or(|name| ev.name == name)
+            && self
+                .selector
+                .is_none_or(|sel| ev.topics.first() == Some(&sel))
     }
 
     /// Waits for the next notification. Returns `None` once the database is closed.
@@ -730,6 +785,45 @@ impl Subscription {
                 Ok(n) if self.wants(&n) => return Some(n),
                 Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
                 Err(_) => return None,
+            }
+        }
+    }
+}
+
+/// Notifications about events of one [`sol!`](crate::sol)-declared type. Created by
+/// [`ChainLite::subscribe_to`].
+pub struct TypedSubscription<E> {
+    inner: Subscription,
+    _event: std::marker::PhantomData<fn() -> E>,
+}
+
+impl<E: TypedEvent> TypedSubscription<E> {
+    /// Waits for the next notification. Returns `None` once the database is closed.
+    pub async fn next(&mut self) -> Option<Notification<Typed<E>>> {
+        loop {
+            let n = self.inner.next().await?;
+            if let Some(t) = Self::convert(n) {
+                return Some(t);
+            }
+        }
+    }
+
+    /// Returns a notification if one is ready, without waiting.
+    pub fn try_next(&mut self) -> Option<Notification<Typed<E>>> {
+        loop {
+            let n = self.inner.try_next()?;
+            if let Some(t) = Self::convert(n) {
+                return Some(t);
+            }
+        }
+    }
+
+    fn convert(n: Notification) -> Option<Notification<Typed<E>>> {
+        match n.try_map(|e| e.typed::<E>()) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warn!(error = %e, "skipping an event that does not decode as the subscribed type");
+                None
             }
         }
     }

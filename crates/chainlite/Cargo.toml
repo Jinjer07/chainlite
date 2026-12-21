@@ -24,6 +24,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 alloy-primitives.workspace = true
 alloy-dyn-abi.workspace = true
 alloy-json-abi.workspace = true
+alloy-sol-types.workspace = true
 redb.workspace = true
 postcard.workspace = true
 serde.workspace = true

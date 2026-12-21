@@ -46,10 +46,10 @@
 //!   cursor of each batch are committed in one transaction, so a crash never leaves
 //!   duplicates or gaps.
 //!
-//! ## Status
+//! ## Verification
 //!
-//! v0.1 trusts the RPC provider. Verification of logs against light-client-verified headers
-//! (Helios, receipts root) is planned for v0.2.
+//! With the `verify` feature every block is checked against headers from a trusted node,
+//! e.g. a local Helios light client; see [`Builder::verify`] (requires the feature).
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
@@ -68,14 +68,35 @@ mod types;
 pub mod verify;
 
 pub use abi::FieldValue;
-pub use builder::{Builder, ChainLite, Subscription};
+pub use builder::{Builder, ChainLite, Subscription, TypedSubscription};
 pub use error::{Error, Result, RpcError};
-pub use query::Query;
+pub use query::{Query, TypedQuery};
 pub use store::{Backfill, CompactMode, CompactReport, Stats};
 pub use types::{
     BlockHeader, BlockReceipt, Event, Finality, Notification, RawLog, ReceiptLog, Status,
-    SyncStatus,
+    SyncStatus, Typed, TypedEvent,
 };
 
 pub use alloy_dyn_abi::DynSolValue;
+/// Re-export of [`alloy_sol_types`], used by [`sol!`].
+pub use alloy_sol_types as sol_types;
+
+/// Declares Solidity events as Rust types, for [`Builder::watch_event`] and
+/// [`ChainLite::events_of`]: alloy's [`sol!`](alloy_sol_types::sol) with the ABI
+/// description ChainLite needs (`#[sol(abi)]`) and no extra dependency.
+///
+/// ```
+/// chainlite::sol! {
+///     event Transfer(address indexed from, address indexed to, uint256 value);
+/// }
+/// ```
+#[macro_export]
+macro_rules! sol {
+    ($($item:tt)*) => {
+        $crate::sol_types::sol! {
+            #![sol(alloy_sol_types = $crate::sol_types, abi, all_derives)]
+            $($item)*
+        }
+    };
+}
 pub use alloy_primitives::{self as primitives, Address, B256, Bytes, I256, U256, address, b256};

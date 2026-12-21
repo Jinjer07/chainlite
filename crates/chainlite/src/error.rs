@@ -103,6 +103,10 @@ pub enum Error {
         reason: String,
     },
 
+    /// A stored event could not be decoded as the requested [`sol!`](crate::sol) type.
+    #[error("cannot decode event: {0}")]
+    Decode(String),
+
     /// The background synchroniser has stopped.
     #[error("synchronisation stopped")]
     Stopped,

@@ -90,6 +90,39 @@ for ev in q {
 }
 ```
 
+## Typed events
+
+*In `main`, coming in 0.3.* Declare events with `chainlite::sol!` (alloy's `sol!`, no extra
+dependency) and get Rust structs instead of field lookups by name:
+
+```rust,ignore
+chainlite::sol! {
+    event Transfer(address indexed from, address indexed to, uint256 value);
+}
+
+let db = ChainLite::open("usdc.db")
+    .rpc(url)
+    .watch_event::<Transfer>(usdc)        // same as .watch(usdc, ["event Transfer(…)"])
+    .start()
+    .await?;
+
+for t in db.events_of::<Transfer>().where_eq("to", me).newest_first().limit(20).all()? {
+    println!("{} sent {} at block {}", t.from, t.value, t.block_number); // t: Typed<Transfer>
+}
+
+let mut live = db.subscribe_to::<Transfer>();
+while let Some(Notification::New(t)) = live.next().await {
+    println!("{} -> {}: {}", t.from, t.to, t.value);
+}
+```
+
+`Typed<E>` dereferences to the event (`t.value`) and carries where it happened
+(`block_number`, `tx_hash`, `log_index`, `status`…). Typed and string-based access work on
+the same file: `events_of::<Transfer>()` also reads a file that watches the short
+`Transfer(address,address,uint256)`, and any `Event` converts with `ev.decode::<Transfer>()`.
+A type whose `indexed` flags differ from what the file stores is refused with
+`Error::Config` rather than decoded wrongly.
+
 ## CLI
 
 ```sh
@@ -239,7 +272,7 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 ## Roadmap
 
 - **v0.2** ✓ — verification against trusted headers (`verify` feature).
-- **v0.3** — ✓ changing the watch list of an existing file; typed events via alloy's `sol!`;
+- **v0.3** — ✓ changing the watch list of an existing file; ✓ typed events via `sol!`;
   WebSocket head subscription.
 - Later — derived tables (e.g. balances), several networks per file, CSV/Parquet export.
 
