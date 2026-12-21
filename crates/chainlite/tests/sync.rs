@@ -12,7 +12,8 @@ use chainlite::{
 const TRANSFER: &str = "event Transfer(address indexed from, address indexed to, uint256 value)";
 const TOKEN: Address = address!("0x00000000000000000000000000000000000000aa");
 const OTHER_TOKEN: Address = address!("0x00000000000000000000000000000000000000bb");
-const TIMEOUT: Duration = Duration::from_secs(20);
+// Only catches a hang: slow CI runners (Windows) need several times the local time.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn user(i: u64) -> Address {
     let mut b = [0u8; 20];
@@ -292,7 +293,12 @@ async fn flaky_rpc_with_limits_still_completes() {
         .start()
         .await
         .unwrap();
-    wait(&db, chain.head()).await;
+    // Slow on purpose: every third call fails and is retried after a pause (~100 pauses),
+    // and each small batch is a durable commit. Allow for a slow disk.
+    tokio::time::timeout(4 * TIMEOUT, db.wait_for_block(chain.head()))
+        .await
+        .unwrap_or_else(|_| panic!("sync stalled: {:?}", db.status()))
+        .unwrap();
     assert_eq!(
         keys(&db.events("Transfer").all().unwrap()),
         direct_keys(&chain)

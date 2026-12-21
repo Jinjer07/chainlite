@@ -15,7 +15,8 @@ chainlite::sol! {
 }
 
 const TOKEN: Address = address!("0x00000000000000000000000000000000000000aa");
-const TIMEOUT: Duration = Duration::from_secs(10);
+// Only catches a hang: slow CI runners (Windows) need several times the local time.
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 enum Cmd {

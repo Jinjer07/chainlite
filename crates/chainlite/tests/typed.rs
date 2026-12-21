@@ -18,7 +18,8 @@ mod nft {
 
 const TOKEN: Address = address!("0x00000000000000000000000000000000000000aa");
 const OTHER: Address = address!("0x00000000000000000000000000000000000000bb");
-const TIMEOUT: Duration = Duration::from_secs(20);
+// Only catches a hang: slow CI runners (Windows) need several times the local time.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn user(i: u64) -> Address {
     let mut b = [0u8; 20];
