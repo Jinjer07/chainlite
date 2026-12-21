@@ -66,6 +66,11 @@ impl EventSpec {
             .and_then(|i| u8::try_from(i).ok())
     }
 
+    /// Solidity type of the parameter at `field`, e.g. `uint256`.
+    pub fn field_type(&self, field: usize) -> &str {
+        self.event.inputs.get(field).map_or("", |p| p.ty.as_str())
+    }
+
     /// Name of the parameter at `field`.
     pub fn field_name(&self, field: u8) -> Option<&str> {
         self.event

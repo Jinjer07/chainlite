@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256};
+use alloy_primitives::{Address, B256, I256};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 use crate::abi::{EventSpec, Registry, WatchSpec};
+use crate::aggregate::{AggSet, Aggregate, AggregateQuery};
 use crate::error::{Error, Result, RpcError};
 use crate::query::{Query, TypedQuery};
 use crate::rpc::{HttpRpc, Rpc};
@@ -23,6 +24,7 @@ use crate::types::{Finality, Notification, SyncStatus, Typed, TypedEvent};
 pub(crate) struct Shared {
     pub store: Store,
     pub registry: Arc<Registry>,
+    pub aggs: Arc<AggSet>,
     pub notify: broadcast::Sender<Notification>,
     pub status: watch::Sender<SyncStatus>,
     pub chain_id: u64,
@@ -103,6 +105,9 @@ impl ChainLite {
             Error::Config("the file is not an initialised ChainLite database".into())
         })?;
         let registry = Registry::new(&meta.watches)?;
+        let stored = store.aggregates()?;
+        let aggs = AggSet::resolve(stored.clone(), &registry)
+            .unwrap_or_else(|_| AggSet::unresolved(stored));
         let (notify, _) = broadcast::channel(16);
         let (status, _) = watch::channel(SyncStatus {
             next_block: meta.next_block,
@@ -111,6 +116,7 @@ impl ChainLite {
         let shared = Arc::new(Shared {
             store,
             registry: Arc::new(registry),
+            aggs: Arc::new(aggs),
             notify,
             status,
             chain_id: meta.chain_id,
@@ -130,6 +136,47 @@ impl ChainLite {
     /// Queries stored events with the given name, e.g. `"Transfer"`.
     pub fn events(&self, name: &str) -> Query<'_> {
         Query::new(self.shared(), Some(name.to_string()))
+    }
+
+    /// Reads the rows of an aggregate registered with [`Builder::aggregate`].
+    ///
+    /// ```no_run
+    /// # fn run(db: chainlite::ChainLite) -> chainlite::Result<()> {
+    /// use chainlite::address;
+    /// let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    /// for row in db.aggregate("balances").contract(usdc).top(10)? {
+    ///     println!("{} {}", row.key_address(), row.sum);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn aggregate(&self, name: &str) -> AggregateQuery<'_> {
+        AggregateQuery::new(self.shared(), name)
+    }
+
+    /// The balance of `holder` in `token` at the end of block `block`, from
+    /// [`Aggregate::balances`]: the current balance minus the transfers stored above that
+    /// block. See [`AggregateQuery::get_at`].
+    pub fn balance_at(&self, token: Address, holder: Address, block: u64) -> Result<I256> {
+        Ok(self
+            .aggregate("balances")
+            .contract(token)
+            .get_at(holder, block)?
+            .map_or(I256::ZERO, |r| r.sum))
+    }
+
+    /// The aggregates this database keeps.
+    pub fn aggregates(&self) -> Vec<Aggregate> {
+        self.shared().aggs.defs.clone()
+    }
+
+    /// The balance of `holder` in `token` from [`Aggregate::balances`] (zero if the holder
+    /// never appeared). Negative only when the file starts after the token's deployment.
+    pub fn balance(&self, token: Address, holder: Address) -> Result<I256> {
+        Ok(self
+            .aggregate("balances")
+            .contract(token)
+            .get(holder)?
+            .map_or(I256::ZERO, |r| r.sum))
     }
 
     /// Queries all stored events, whatever their name.
@@ -297,6 +344,7 @@ pub struct Builder {
     compact_every: Option<(Duration, CompactMode)>,
     watch_from: HashMap<Address, u64>,
     drop_unwatched: bool,
+    aggregates: Vec<Aggregate>,
     #[cfg(feature = "verify")]
     trusted: Option<Trusted>,
     #[cfg(feature = "ws")]
@@ -338,6 +386,7 @@ impl Builder {
             compact_every: None,
             watch_from: HashMap::new(),
             drop_unwatched: false,
+            aggregates: Vec::new(),
             #[cfg(feature = "verify")]
             trusted: None,
             #[cfg(feature = "ws")]
@@ -428,6 +477,31 @@ impl Builder {
     /// accident.
     pub fn drop_unwatched(mut self) -> Self {
         self.drop_unwatched = true;
+        self
+    }
+
+    /// Maintains a derived table — token balances, a sum or a count — during sync. See
+    /// [`Aggregate`] and [`ChainLite::aggregate`].
+    ///
+    /// Aggregates are part of the configuration, like watches: an aggregate added to an
+    /// existing file is computed from the events already stored when the file opens, and one
+    /// left out is deleted.
+    ///
+    /// ```no_run
+    /// # async fn run() -> chainlite::Result<()> {
+    /// use chainlite::{Aggregate, ChainLite, address};
+    /// let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    /// let db = ChainLite::open("usdc.db")
+    ///     .rpc("https://eth.example-rpc.com")
+    ///     .watch(usdc, ["event Transfer(address indexed from, address indexed to, uint256 value)"])
+    ///     .aggregate(Aggregate::balances("Transfer"))
+    ///     .start()
+    ///     .await?;
+    /// let balance = db.balance(usdc, address!("0x28C6c06298d514Db089934071355E5743bf21d60"))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn aggregate(mut self, aggregate: Aggregate) -> Self {
+        self.aggregates.push(aggregate);
         self
     }
 
@@ -634,6 +708,7 @@ impl Builder {
     /// [`drop_unwatched`](Self::drop_unwatched).
     pub async fn start(self) -> Result<ChainLite> {
         let registry = Registry::new(&self.watches)?;
+        let aggs = AggSet::resolve(self.aggregates.clone(), &registry)?;
         let rpc: Arc<dyn Rpc> = match self.client {
             Some(c) => c,
             None => Arc::new(HttpRpc::new(self.urls)?),
@@ -655,6 +730,7 @@ impl Builder {
             }
         }
         let store = Store::open(&self.path)?;
+        let resumed = store.meta()?.is_some();
         match store.meta()? {
             Some(meta) => {
                 if meta.chain_id != chain_id {
@@ -684,6 +760,10 @@ impl Builder {
                 info!(from_block = start, chain_id, "created new database");
             }
         }
+        let rebuilt = store.sync_aggregates(&registry, &aggs)?;
+        if resumed && !rebuilt.is_empty() {
+            info!(aggregates = ?rebuilt, "computed aggregates from stored events");
+        }
         #[cfg(feature = "verify")]
         let verifying = trusted.is_some();
         #[cfg(not(feature = "verify"))]
@@ -704,6 +784,7 @@ impl Builder {
         let shared = Arc::new(Shared {
             store,
             registry: Arc::new(registry),
+            aggs: Arc::new(aggs),
             notify,
             status,
             chain_id,

@@ -4,6 +4,33 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- Balances and aggregates: `Builder::aggregate` with `Aggregate::balances`, `sum` and
+  `count` (grouped with `.by(field)`), updated in the same transaction as the events and
+  undone on reorgs. Read with `ChainLite::balance` and `ChainLite::aggregate(name)` —
+  `get`, `total`, `all`, `top`, `most_frequent`. An aggregate added to an existing file is
+  computed from its events. Checked on mainnet against `balanceOf`.
+- Past values: `ChainLite::balance_at(token, holder, block)`, `AggregateQuery::get_at` and
+  `total_at`, computed through the existing indexes.
+- CLI: `sync --balances/--sum/--count`, `chainlite balances`, `chainlite aggregate`, both
+  with `--at-block`.
+- `Stats::aggregates`, `ChainLite::aggregates`.
+- `Query::for_each` streams results of any size; `Query::field_names`.
+- CLI: `query --json` prints JSON Lines.
+
+### Changed
+- File format 3 (adds the `aggregates` table). Format 2 files are upgraded when opened;
+  older versions of ChainLite cannot open them afterwards.
+- `Stats` is `#[non_exhaustive]`.
+- Queries read only what they return. On 300,000 events: `count()` 277 → 9.5 ms, the newest
+  10 events 9.3 → 0.011 ms, conditions on both `from` and `to` 30 → 0.16 ms.
+- CLI `query` writes events as it reads them. CSV has a column for every field the selected
+  events can have, and prints `bytes` values as hex and arrays as JSON.
+
+### Fixed
+- `stats()` could deadlock with an online compaction starting at the same moment.
+- CLI: `chainlite query … | head` no longer panics.
+
 ## [0.3.1] — 2026-12-21
 
 ### Changed

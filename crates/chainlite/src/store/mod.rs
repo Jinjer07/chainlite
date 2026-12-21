@@ -7,28 +7,35 @@
 //! | `events`    | `(block, log_index)`                  | raw log (postcard)                 |
 //! | `idx_event` | `selector ‖ block ‖ log_index`        | `()`                               |
 //! | `idx_field` | `selector ‖ field ‖ word ‖ block ‖ log_index` | `()`                       |
+//! | `aggregates`| `keccak(name)[..8] ‖ contract ‖ group` | `count ‖ sum` (see [`crate::aggregate`]) |
 //!
 //! Every batch (events, index entries, block headers and the cursor) is written in one redb
 //! transaction, so a crash leaves the file either before or after the batch, never in between.
 
 mod keys;
+mod scan;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
+use parking_lot::{RwLock, RwLockReadGuard};
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::abi::{Registry, WatchSpec};
+use crate::abi::{EventSpec, Registry, WatchSpec};
+use crate::aggregate::{self, AggSet, Aggregate, AggregateRow, Deltas};
 use crate::error::{Error, Result};
 use crate::types::{BlockHeader, Event, RawLog, Status};
-pub(crate) use keys::{event_key, field_key};
+use scan::{Key, Scan};
 
 /// Bumped on every incompatible change of the file layout.
-pub(crate) const FORMAT_VERSION: u64 = 2;
+pub(crate) const FORMAT_VERSION: u64 = 3;
+/// Files of this version are upgraded on open (3 added the `aggregates` table).
+const UPGRADABLE_FROM: u64 = 2;
 /// How many recent block headers are always kept for reorg detection.
 pub(crate) const KEEP_BLOCKS: u64 = 128;
 
@@ -37,6 +44,7 @@ const BLOCKS: TableDefinition<u64, &[u8]> = TableDefinition::new("blocks");
 const EVENTS: TableDefinition<(u64, u64), &[u8]> = TableDefinition::new("events");
 const IDX_EVENT: TableDefinition<&[u8], ()> = TableDefinition::new("idx_event");
 const IDX_FIELD: TableDefinition<&[u8], ()> = TableDefinition::new("idx_field");
+const AGG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("aggregates");
 
 mod meta_key {
     pub const VERSION: &str = "format_version";
@@ -52,6 +60,8 @@ mod meta_key {
     /// JSON list of [`super::BackfillJob`]: watches added to an existing file whose history
     /// below the main cursor is still being downloaded.
     pub const BACKFILL: &str = "backfill";
+    /// JSON list of [`crate::Aggregate`] the `aggregates` table holds.
+    pub const AGGREGATES: &str = "aggregates";
 }
 
 /// History of watches added to an existing file: `next..end` still to be downloaded.
@@ -130,19 +140,36 @@ pub(crate) struct ChainView {
     pub finalized: Option<u64>,
 }
 
-/// Which index a [`Scan`] walks.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum IndexKind {
-    Event,
-    Field,
+/// What a query reads.
+pub(crate) struct Selection<'a> {
+    /// Events of these signatures (all different), each with the field values wanted.
+    pub parts: Vec<(&'a EventSpec, Vec<(u8, B256)>)>,
+    pub contract: Option<Address>,
+    /// First and last block, inclusive.
+    pub blocks: (u64, u64),
+    pub reverse: bool,
+    pub limit: Option<usize>,
 }
 
-/// An inclusive key range over one index table.
-#[derive(Debug, Clone)]
-pub(crate) struct Scan {
-    pub index: IndexKind,
-    pub lo: Vec<u8>,
-    pub hi: Vec<u8>,
+thread_local! {
+    /// Read guards of any store held by this thread.
+    static READING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Shared access to the database; see [`Store::db`].
+struct DbGuard<'a>(RwLockReadGuard<'a, Database>);
+
+impl std::ops::Deref for DbGuard<'_> {
+    type Target = Database;
+    fn deref(&self) -> &Database {
+        &self.0
+    }
+}
+
+impl Drop for DbGuard<'_> {
+    fn drop(&mut self) {
+        READING.set(READING.get() - 1);
+    }
 }
 
 impl From<CompactMode> for redb::CompactionMode {
@@ -179,6 +206,7 @@ pub enum CompactMode {
 
 /// Counters for `ChainLite::stats`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Stats {
     /// Chain id of the indexed network.
     pub chain_id: u64,
@@ -196,6 +224,8 @@ pub struct Stats {
     /// History of contracts added to this file that is still being downloaded. Until it is
     /// done, queries miss their events below each `end_block`.
     pub backfill: Vec<Backfill>,
+    /// Names of the aggregates the file keeps.
+    pub aggregates: Vec<String>,
 }
 
 pub(crate) struct Store {
@@ -229,6 +259,15 @@ impl Store {
             txn.open_table(EVENTS)?;
             txn.open_table(IDX_EVENT)?;
             txn.open_table(IDX_FIELD)?;
+            txn.open_table(AGG)?;
+            let mut meta = txn.open_table(META)?;
+            let version = meta
+                .get(meta_key::VERSION)?
+                .map(|v| bytes_u64(v.value()))
+                .transpose()?;
+            if version == Some(UPGRADABLE_FROM) {
+                meta.insert(meta_key::VERSION, u64_bytes(FORMAT_VERSION).as_slice())?;
+            }
         }
         txn.commit()?;
         Ok(Self {
@@ -238,8 +277,17 @@ impl Store {
         })
     }
 
-    fn db(&self) -> RwLockReadGuard<'_, Database> {
-        self.db.read().unwrap_or_else(|e| e.into_inner())
+    /// Reads may nest on a thread (a query callback that queries again): the inner ones must
+    /// not queue behind a compaction that itself waits for the outer one.
+    fn db(&self) -> DbGuard<'_> {
+        let nested = READING.get() > 0;
+        let guard = if nested {
+            self.db.read_recursive()
+        } else {
+            self.db.read()
+        };
+        READING.set(READING.get() + 1);
+        DbGuard(guard)
     }
 
     /// Space the file takes on disk. redb grows its file sparsely, so on Unix the length can
@@ -259,7 +307,7 @@ impl Store {
     /// until done; the syncer should be held off with `gate` first.
     pub fn compact_open(&self, mode: CompactMode) -> Result<CompactReport> {
         let before = Self::file_size(&self.path)?;
-        let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
+        let mut db = self.db.write();
         while db.compact(mode.into()).map_err(|e| match e {
             // Cannot happen while we hold the write guard, unless a caller leaks a transaction.
             redb::CompactionError::TransactionInProgress => Error::InUse,
@@ -290,7 +338,7 @@ impl Store {
                 .get(meta_key::VERSION)?
                 .ok_or_else(|| Error::Config("the file is not a ChainLite database".into()))?;
             let version = bytes_u64(version.value())?;
-            if version != FORMAT_VERSION {
+            if version != FORMAT_VERSION && version != UPGRADABLE_FROM {
                 return Err(Error::UnsupportedFormat {
                     found: version,
                     expected: FORMAT_VERSION,
@@ -374,10 +422,6 @@ impl Store {
     }
 
     /// Smallest number of topics among stored logs of this event (`None`: none stored).
-    pub fn min_topics(&self, sel: &B256) -> Result<Option<usize>> {
-        Ok(self.meta_u64(&min_topics_key(sel))?.map(|n| n as usize))
-    }
-
     pub fn next_block(&self) -> Result<u64> {
         Ok(self.meta_u64(meta_key::NEXT_BLOCK)?.unwrap_or(0))
     }
@@ -455,6 +499,11 @@ impl Store {
                     end_block: j.end,
                 })
                 .collect(),
+            aggregates: self
+                .aggregates()?
+                .iter()
+                .map(|a| a.name().to_string())
+                .collect(),
         })
     }
 
@@ -488,9 +537,11 @@ impl Store {
 
     /// Writes logs, headers, index entries and the new cursor atomically.
     /// Returns the decoded events that were written.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         reg: &Registry,
+        aggs: &AggSet,
         logs: &[RawLog],
         headers: &[BlockHeader],
         next_block: u64,
@@ -501,6 +552,7 @@ impl Store {
         let out;
         let mut event_blocks: BTreeMap<u64, (B256, Option<u64>)> = BTreeMap::new();
         let mut min_topics: BTreeMap<B256, usize> = BTreeMap::new();
+        let mut deltas = Deltas::new();
         let db = self.db();
         let txn = db.begin_write()?;
         {
@@ -512,6 +564,7 @@ impl Store {
 
             out = write_logs(
                 reg,
+                aggs,
                 logs,
                 &header_ts,
                 view,
@@ -520,7 +573,9 @@ impl Store {
                 &mut idx_field,
                 &mut event_blocks,
                 &mut min_topics,
+                &mut deltas,
             )?;
+            put_deltas(&mut txn.open_table(AGG)?, deltas)?;
             for h in headers {
                 let rec = BlockRec {
                     hash: h.hash.0,
@@ -568,8 +623,15 @@ impl Store {
 
     /// Deletes everything at or above `new_next` and moves the cursor back, atomically.
     /// Returns the removed events, oldest first.
-    pub fn rollback(&self, reg: &Registry, new_next: u64, view: ChainView) -> Result<Vec<Event>> {
+    pub fn rollback(
+        &self,
+        reg: &Registry,
+        aggs: &AggSet,
+        new_next: u64,
+        view: ChainView,
+    ) -> Result<Vec<Event>> {
         let mut removed = Vec::new();
+        let mut deltas = Deltas::new();
         let db = self.db();
         let txn = db.begin_write()?;
         {
@@ -595,10 +657,15 @@ impl Store {
                         }
                     }
                 }
+                let sel = topics.first().copied();
                 if let Some(ev) = build_event(reg, (b, i), stored, view) {
+                    if let Some(sel) = sel {
+                        aggs.add(&mut deltas, ev.address, &sel, &ev.fields, -1);
+                    }
                     removed.push(ev);
                 }
             }
+            put_deltas(&mut txn.open_table(AGG)?, deltas)?;
             blocks.retain_in(new_next.., |_, _| false)?;
             // Blocks below `verified_from` that are synced again are verified this time.
             let verified = meta
@@ -620,6 +687,209 @@ impl Store {
         }
         txn.commit()?;
         Ok(removed)
+    }
+
+    /// The aggregates the file holds.
+    pub fn aggregates(&self) -> Result<Vec<Aggregate>> {
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        match meta.get(meta_key::AGGREGATES)? {
+            Some(v) => serde_json::from_slice(v.value()).map_err(|e| Error::Storage(e.to_string())),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Makes the `aggregates` table hold exactly `aggs`: drops rows of aggregates no longer
+    /// configured and recomputes, from the stored events, those that are new or changed.
+    /// Returns the names recomputed.
+    pub fn sync_aggregates(&self, reg: &Registry, aggs: &AggSet) -> Result<Vec<String>> {
+        let stored = self.aggregates()?;
+        let stale: Vec<&Aggregate> = stored.iter().filter(|a| !aggs.defs.contains(a)).collect();
+        let fresh: Vec<&Aggregate> = aggs.defs.iter().filter(|a| !stored.contains(a)).collect();
+        if stale.is_empty() && fresh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = self.db();
+        let txn = db.begin_write()?;
+        {
+            let mut table = txn.open_table(AGG)?;
+            for a in stale.iter().chain(&fresh) {
+                let p = aggregate::prefix(a.name());
+                let mut hi = p.to_vec();
+                hi.extend_from_slice(&[0xff; 52]);
+                table.retain_in(p.as_slice()..=hi.as_slice(), |_, _| false)?;
+            }
+            if !fresh.is_empty() {
+                let only = AggSet::resolve(fresh.iter().map(|a| (*a).clone()).collect(), reg)?;
+                let events = txn.open_table(EVENTS)?;
+                let mut deltas = Deltas::new();
+                for item in events.iter()? {
+                    let (_, v) = item?;
+                    let stored: StoredLog = postcard::from_bytes(v.value())?;
+                    let topics = stored.topics();
+                    let Some(sel) = topics.first().copied() else {
+                        continue;
+                    };
+                    let Some(spec) = reg.spec(&sel) else { continue };
+                    let Ok(fields) = spec.decode(&topics, &stored.data) else {
+                        continue;
+                    };
+                    only.add(&mut deltas, Address::from(stored.address), &sel, &fields, 1);
+                    if deltas.len() > 100_000 {
+                        put_deltas(&mut table, std::mem::take(&mut deltas))?;
+                    }
+                }
+                put_deltas(&mut table, deltas)?;
+            }
+            let defs = serde_json::to_vec(&aggs.defs).map_err(|e| Error::Storage(e.to_string()))?;
+            txn.open_table(META)?
+                .insert(meta_key::AGGREGATES, defs.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(fresh.iter().map(|a| a.name().to_string()).collect())
+    }
+
+    /// Rows of aggregate `name` (of one contract, if given), in key order.
+    pub fn aggregate_rows(
+        &self,
+        name: &str,
+        contract: Option<Address>,
+    ) -> Result<Vec<AggregateRow>> {
+        let mut lo = aggregate::prefix(name).to_vec();
+        if let Some(c) = contract {
+            lo.extend_from_slice(c.as_slice());
+        }
+        let mut hi = lo.clone();
+        hi.resize(60, 0xff);
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let t = txn.open_table(AGG)?;
+        t.range(lo.as_slice()..=hi.as_slice())?
+            .map(|item| {
+                let (k, v) = item?;
+                aggregate::row_from(k.value(), v.value())
+            })
+            .collect()
+    }
+
+    /// Row `(contract, key)` of aggregate `name` as it was after block `block`: the current
+    /// row minus the events above `block`, found through the index of each rule's group
+    /// field, all in one read snapshot. `None` if the row was empty then.
+    pub fn aggregate_row_at(
+        &self,
+        reg: &Registry,
+        aggs: &AggSet,
+        name: &str,
+        contract: Address,
+        key: B256,
+        block: u64,
+    ) -> Result<Option<AggregateRow>> {
+        let mut row_key = aggregate::prefix(name).to_vec();
+        row_key.extend_from_slice(contract.as_slice());
+        row_key.extend_from_slice(key.as_slice());
+        let rules = aggs.rules_of(name);
+        if rules.is_empty() {
+            return Err(Error::Config(format!(
+                "aggregate `{name}` has no rule for the watched events"
+            )));
+        }
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let (mut count, mut sum) = match txn.open_table(AGG)?.get(row_key.as_slice())? {
+            Some(v) => aggregate::decode_row(v.value())?,
+            None => (0, alloy_primitives::I256::ZERO),
+        };
+        let Some(after) = block.checked_add(1) else {
+            return (count != 0 || !sum.is_zero())
+                .then(|| aggregate::row_from(&row_key, &aggregate::encode_row(count, sum)))
+                .transpose();
+        };
+        let meta = txn.open_table(META)?;
+        let events = txn.open_table(EVENTS)?;
+        let idx_event = txn.open_table(IDX_EVENT)?;
+        let idx_field = txn.open_table(IDX_FIELD)?;
+        let mut deltas = Deltas::new();
+        for (sel, rule) in rules {
+            let Some(spec) = reg.spec(&sel) else { continue };
+            let lo_hi = |prefix: Vec<u8>| {
+                let mut lo = prefix.clone();
+                lo.extend_from_slice(&after.to_be_bytes());
+                lo.extend_from_slice(&0u64.to_be_bytes());
+                let mut hi = prefix;
+                hi.extend_from_slice(&[0xff; 16]);
+                (lo, hi)
+            };
+            let tails: Vec<(u64, u64)> = match rule.group {
+                Some(g) => {
+                    let field = u8::try_from(g).unwrap_or(u8::MAX);
+                    let min_topics = meta
+                        .get(min_topics_key(&sel).as_str())?
+                        .map(|v| bytes_u64(v.value()))
+                        .transpose()?
+                        .map(|n| n as usize);
+                    // No event stored yet: nothing to subtract.
+                    if min_topics.is_some() && !spec.field_always_indexed(field, min_topics) {
+                        return Err(Error::Config(format!(
+                            "aggregate `{name}`: history needs `{}` of `{}` to be an indexed field",
+                            spec.field_name(field).unwrap_or_default(),
+                            spec.name
+                        )));
+                    }
+                    let (lo, hi) = lo_hi(keys::field_prefix(&sel, field, &key));
+                    idx_field
+                        .range(lo.as_slice()..=hi.as_slice())?
+                        .map(|item| item.map(|(k, _)| keys::tail_key(k.value())))
+                        .collect::<std::result::Result<_, _>>()?
+                }
+                None if key.is_zero() => {
+                    let (lo, hi) = lo_hi(keys::event_prefix(&sel));
+                    idx_event
+                        .range(lo.as_slice()..=hi.as_slice())?
+                        .map(|item| item.map(|(k, _)| keys::tail_key(k.value())))
+                        .collect::<std::result::Result<_, _>>()?
+                }
+                None => continue,
+            };
+            for (b, i) in tails {
+                let Some(v) = events.get((b, i))? else {
+                    continue;
+                };
+                let stored: StoredLog = postcard::from_bytes(v.value())?;
+                if Address::from(stored.address) != contract {
+                    continue;
+                }
+                let topics = stored.topics();
+                if let Ok(fields) = spec.decode(&topics, &stored.data) {
+                    aggregate::add_one(rule, &mut deltas, contract, &fields, 1);
+                }
+            }
+        }
+        if let Some((dc, ds)) = deltas.get(&row_key) {
+            count -= dc;
+            sum = sum.wrapping_sub(*ds);
+        }
+        (count != 0 || !sum.is_zero())
+            .then(|| aggregate::row_from(&row_key, &aggregate::encode_row(count, sum)))
+            .transpose()
+    }
+
+    /// One row of aggregate `name`.
+    pub fn aggregate_row(
+        &self,
+        name: &str,
+        contract: Address,
+        key: B256,
+    ) -> Result<Option<AggregateRow>> {
+        let mut k = aggregate::prefix(name).to_vec();
+        k.extend_from_slice(contract.as_slice());
+        k.extend_from_slice(key.as_slice());
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let t = txn.open_table(AGG)?;
+        t.get(k.as_slice())?
+            .map(|v| aggregate::row_from(&k, v.value()))
+            .transpose()
     }
 
     pub fn backfill_jobs(&self) -> Result<Vec<BackfillJob>> {
@@ -680,6 +950,13 @@ impl Store {
                     meta.remove(min_topics_key(sel).as_str())?;
                 }
             }
+            if deleted > 0 {
+                // The aggregates still count the deleted events. Forgetting them in this
+                // same transaction makes `sync_aggregates` recompute them, even if the
+                // process dies before it gets there.
+                txn.open_table(AGG)?.retain(|_, _| false)?;
+                meta.remove(meta_key::AGGREGATES)?;
+            }
             put_jobs(&mut meta, &jobs)?;
             meta.insert(meta_key::WATCH, watch.as_slice())?;
         }
@@ -692,6 +969,7 @@ impl Store {
     pub fn apply_backfill(
         &self,
         reg: &Registry,
+        aggs: &AggSet,
         job: &BackfillJob,
         logs: &[RawLog],
         job_next: u64,
@@ -700,6 +978,7 @@ impl Store {
         let header_ts = BTreeMap::new();
         let mut event_blocks: BTreeMap<u64, (B256, Option<u64>)> = BTreeMap::new();
         let mut min_topics: BTreeMap<B256, usize> = BTreeMap::new();
+        let mut deltas = Deltas::new();
         let out;
         let db = self.db();
         let txn = db.begin_write()?;
@@ -715,6 +994,7 @@ impl Store {
             }
             out = write_logs(
                 reg,
+                aggs,
                 logs,
                 &header_ts,
                 view,
@@ -723,7 +1003,9 @@ impl Store {
                 &mut idx_field,
                 &mut event_blocks,
                 &mut min_topics,
+                &mut deltas,
             )?;
+            put_deltas(&mut txn.open_table(AGG)?, deltas)?;
             for (b, (hash, ts)) in &event_blocks {
                 let existing: Option<BlockRec> = blocks
                     .get(*b)?
@@ -755,68 +1037,95 @@ impl Store {
         Ok(out)
     }
 
-    /// Runs index scans in one read snapshot, loads matching events in key order and keeps
-    /// those accepted by `keep`, up to `limit`.
-    pub fn collect(
+    /// Passes the selected events to `f` in key order, one at a time, from one read snapshot;
+    /// stops at the limit or the first error. Without `f` only counts them, decoding events
+    /// only for conditions the indexes cannot answer. Returns their number.
+    pub fn visit<E: From<Error>>(
         &self,
         reg: &Registry,
-        scans: &[Scan],
-        reverse: bool,
-        limit: Option<usize>,
-        mut keep: impl FnMut(&Event) -> bool,
-    ) -> Result<Vec<Event>> {
+        q: &Selection<'_>,
+        mut f: Option<&mut dyn FnMut(Event) -> std::result::Result<(), E>>,
+    ) -> std::result::Result<usize, E> {
+        struct Part<'a> {
+            scan: Scan,
+            head: Option<Key>,
+            /// Conditions to check on the decoded event.
+            rest: Vec<(u8, B256)>,
+            /// The contract to check, if the signature is watched on others too.
+            contract: Option<&'a Address>,
+        }
         let db = self.db();
-        let txn = db.begin_read()?;
-        let view = {
-            let t = txn.open_table(META)?;
-            let head = t
-                .get(meta_key::HEAD)?
-                .map(|v| bytes_u64(v.value()))
-                .transpose()?
-                .unwrap_or(0);
-            let finalized = t
-                .get(meta_key::FINALIZED)?
-                .map(|v| bytes_u64(v.value()))
-                .transpose()?;
-            ChainView { head, finalized }
+        let txn = db.begin_read().map_err(Error::from)?;
+        let meta = txn.open_table(META).map_err(Error::from)?;
+        let number = |key: &str| -> Result<Option<u64>> {
+            meta.get(key)?.map(|v| bytes_u64(v.value())).transpose()
         };
-        let mut found: Vec<(u64, u64)> = Vec::new();
-        for scan in scans {
-            match scan.index {
-                IndexKind::Event => {
-                    let t = txn.open_table(IDX_EVENT)?;
-                    for item in t.range(scan.lo.as_slice()..=scan.hi.as_slice())? {
-                        found.push(keys::tail_key(item?.0.value()));
-                    }
-                }
-                IndexKind::Field => {
-                    let t = txn.open_table(IDX_FIELD)?;
-                    for item in t.range(scan.lo.as_slice()..=scan.hi.as_slice())? {
-                        found.push(keys::tail_key(item?.0.value()));
-                    }
-                }
-            }
+        let view = ChainView {
+            head: number(meta_key::HEAD)?.unwrap_or(0),
+            finalized: number(meta_key::FINALIZED)?,
+        };
+        let mut parts = Vec::with_capacity(q.parts.len());
+        for (spec, conds) in &q.parts {
+            let sel = spec.selector;
+            let contract = q.contract.as_ref().filter(|_| {
+                let watched = reg.pairs().filter(|(_, s)| *s == sel).count();
+                watched > 1 || !reg.pairs().any(|p| Some(p) == q.contract.map(|c| (c, sel)))
+            });
+            let min_topics = number(&min_topics_key(&sel))?.map(|n| n as usize);
+            let (indexed, rest): (Vec<_>, Vec<_>) = conds
+                .iter()
+                .partition(|(f, _)| spec.field_always_indexed(*f, min_topics));
+            let mut scan = Scan::new(&txn, &sel, &indexed, q.blocks)?;
+            parts.push(Part {
+                head: scan.next(q.reverse)?,
+                scan,
+                rest,
+                contract,
+            });
         }
-        found.sort_unstable();
-        found.dedup();
-        if reverse {
-            found.reverse();
-        }
-        let events = txn.open_table(EVENTS)?;
-        let mut out = Vec::new();
-        for key in found {
-            if limit.is_some_and(|l| out.len() >= l) {
-                break;
+        let events = txn.open_table(EVENTS).map_err(Error::from)?;
+        let mut n = 0;
+        while q.limit.is_none_or(|l| n < l) {
+            // The next key among all signatures.
+            let heads = parts.iter_mut().filter(|p| p.head.is_some());
+            let next = if q.reverse {
+                heads.max_by_key(|p| p.head)
+            } else {
+                heads.min_by_key(|p| p.head)
+            };
+            let Some(part) = next else { break };
+            let Some(key) = part.head else { break };
+            part.head = part.scan.next(q.reverse)?;
+
+            if f.is_none() && part.rest.is_empty() && part.contract.is_none() {
+                n += 1;
+                continue;
             }
-            let Some(v) = events.get(key)? else { continue };
-            let stored: StoredLog = postcard::from_bytes(v.value())?;
-            if let Some(ev) = build_event(reg, key, stored, view)
-                && keep(&ev)
+            let Some(v) = events.get(key).map_err(Error::from)? else {
+                continue;
+            };
+            // The address comes first in a stored log.
+            if let Some(c) = part.contract
+                && v.value().get(..20) != Some(c.as_slice())
             {
-                out.push(ev);
+                continue;
             }
+            if f.is_some() || !part.rest.is_empty() {
+                let stored = postcard::from_bytes(v.value()).map_err(Error::from)?;
+                let Some(ev) = build_event(reg, key, stored, view) else {
+                    continue;
+                };
+                let field = |i: u8| ev.fields.get(usize::from(i)).and_then(|(_, v)| v.as_word());
+                if !part.rest.iter().all(|(i, w)| field(*i) == Some(*w)) {
+                    continue;
+                }
+                if let Some(f) = &mut f {
+                    f(ev)?;
+                }
+            }
+            n += 1;
         }
-        Ok(out)
+        Ok(n)
     }
 }
 
@@ -860,6 +1169,7 @@ fn lower_min_topics(
 #[allow(clippy::too_many_arguments)]
 fn write_logs(
     reg: &Registry,
+    aggs: &AggSet,
     logs: &[RawLog],
     header_ts: &BTreeMap<u64, u64>,
     view: ChainView,
@@ -868,6 +1178,7 @@ fn write_logs(
     idx_field: &mut redb::Table<&[u8], ()>,
     event_blocks: &mut BTreeMap<u64, (B256, Option<u64>)>,
     min_topics: &mut BTreeMap<B256, usize>,
+    deltas: &mut Deltas,
 ) -> Result<Vec<Event>> {
     let mut out = Vec::with_capacity(logs.len());
     for log in logs {
@@ -885,7 +1196,12 @@ fn write_logs(
         let (b, i) = (log.block_number, log.log_index);
         let ts = log.block_timestamp.or_else(|| header_ts.get(&b).copied());
         let stored = StoredLog::from_raw(log, ts);
-        events.insert((b, i), postcard::to_allocvec(&stored)?.as_slice())?;
+        let existed = events
+            .insert((b, i), postcard::to_allocvec(&stored)?.as_slice())?
+            .is_some();
+        if !existed {
+            aggs.add(deltas, log.address, &sel, &fields, 1);
+        }
         idx_event.insert(keys::event_key(&sel, b, i).as_slice(), ())?;
         for (fi, w) in spec.index_words(&log.topics) {
             idx_field.insert(keys::field_key(&sel, fi, &w, b, i).as_slice(), ())?;
@@ -911,6 +1227,26 @@ fn write_logs(
         });
     }
     Ok(out)
+}
+
+/// Adds accumulated changes to the aggregate rows, deleting rows that drop to zero.
+fn put_deltas(t: &mut redb::Table<&[u8], &[u8]>, deltas: Deltas) -> Result<()> {
+    for (key, (dc, ds)) in deltas {
+        if dc == 0 && ds.is_zero() {
+            continue;
+        }
+        let (c, s) = match t.get(key.as_slice())? {
+            Some(v) => aggregate::decode_row(v.value())?,
+            None => (0, alloy_primitives::I256::ZERO),
+        };
+        let (c, s) = (c + dc, s.wrapping_add(ds));
+        if c == 0 && s.is_zero() {
+            t.remove(key.as_slice())?;
+        } else {
+            t.insert(key.as_slice(), aggregate::encode_row(c, s).as_slice())?;
+        }
+    }
+    Ok(())
 }
 
 fn min_topics_key(sel: &B256) -> String {
@@ -947,4 +1283,87 @@ fn build_event(
         topics,
         data: stored.data.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+
+    fn set_version(path: &Path, version: u64, drop_aggregates: bool) {
+        let db = Database::open(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        if drop_aggregates {
+            txn.delete_table(AGG).unwrap();
+        }
+        txn.open_table(META)
+            .unwrap()
+            .insert(meta_key::VERSION, u64_bytes(version).as_slice())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn format_upgrade_and_reconfigure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.db");
+        let watches = [WatchSpec {
+            address: address!("0x00000000000000000000000000000000000000aa"),
+            signatures: vec!["Transfer(address,address,uint256)".into()],
+        }];
+        Store::open(&path).unwrap().init(1, &watches, 5).unwrap();
+
+        set_version(&path, 2, true);
+        let store = Store::open(&path).unwrap();
+        let meta = store.meta().unwrap().unwrap();
+        assert_eq!(meta.next_block, 5);
+        assert!(store.aggregates().unwrap().is_empty());
+        assert!(store.aggregate_rows("balances", None).unwrap().is_empty());
+        drop(store);
+        assert_eq!(
+            Store::open(&path)
+                .unwrap()
+                .meta_u64(meta_key::VERSION)
+                .unwrap(),
+            Some(FORMAT_VERSION)
+        );
+
+        // Deleting events forgets the aggregates in the same transaction.
+        let store = Store::open(&path).unwrap();
+        let reg = Registry::new(&watches).unwrap();
+        let aggs = AggSet::resolve(vec![Aggregate::count("n", "Transfer")], &reg).unwrap();
+        let sel = reg.selectors()[0];
+        let log = RawLog {
+            address: watches[0].address,
+            topics: vec![sel, B256::ZERO, B256::ZERO],
+            data: B256::ZERO.to_vec().into(),
+            block_number: 5,
+            block_hash: B256::ZERO,
+            block_timestamp: None,
+            tx_hash: B256::ZERO,
+            log_index: 0,
+            removed: false,
+        };
+        store.sync_aggregates(&reg, &aggs).unwrap();
+        let view = ChainView {
+            head: 5,
+            finalized: None,
+        };
+        store.apply(&reg, &aggs, &[log], &[], 6, view).unwrap();
+        assert_eq!(store.aggregate_rows("n", None).unwrap().len(), 1);
+        let removed = [(watches[0].address, sel)];
+        let n = store
+            .reconfigure(&reg, &reg, &removed, &watches, vec![])
+            .unwrap();
+        assert_eq!(n, 1);
+        assert!(store.aggregate_rows("n", None).unwrap().is_empty());
+        assert!(store.aggregates().unwrap().is_empty());
+        drop(store);
+
+        set_version(&path, 1, false);
+        assert!(matches!(
+            Store::open(&path).unwrap().meta(),
+            Err(Error::UnsupportedFormat { found: 1, .. })
+        ));
+    }
 }

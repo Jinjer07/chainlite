@@ -28,6 +28,7 @@ alloy-dyn-abi.workspace = true
 alloy-json-abi.workspace = true
 alloy-sol-types.workspace = true
 redb.workspace = true
+parking_lot.workspace = true
 postcard.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -232,10 +232,14 @@ impl Syncer {
         self.verify(&registry, from, to, &logs, Some(&header))
             .await?;
         let n = logs.len();
-        let events =
-            self.shared
-                .store
-                .apply(&self.shared.registry, &logs, &[header], to + 1, self.view)?;
+        let events = self.shared.store.apply(
+            &self.shared.registry,
+            &self.shared.aggs,
+            &logs,
+            &[header],
+            to + 1,
+            self.view,
+        )?;
         if to - from + 1 >= self.range {
             self.grow_range();
         }
@@ -310,10 +314,14 @@ impl Syncer {
             return Ok(Step::Advanced);
         }
         let n = logs.len();
-        let events = self
-            .shared
-            .store
-            .apply_backfill(&reg, &job, &logs, to + 1, self.view)?;
+        let events = self.shared.store.apply_backfill(
+            &reg,
+            &self.shared.aggs,
+            &job,
+            &logs,
+            to + 1,
+            self.view,
+        )?;
         if to - from + 1 >= self.range {
             self.grow_range();
         }
@@ -379,10 +387,14 @@ impl Syncer {
         let registry = Arc::clone(&self.shared.registry);
         let logs = self.clean(&registry, logs, n, n)?;
         self.verify(&registry, n, n, &logs, Some(&header)).await?;
-        let events =
-            self.shared
-                .store
-                .apply(&self.shared.registry, &logs, &[header], n + 1, self.view)?;
+        let events = self.shared.store.apply(
+            &self.shared.registry,
+            &self.shared.aggs,
+            &logs,
+            &[header],
+            n + 1,
+            self.view,
+        )?;
         debug!(block = n, logs = events.len(), "followed");
         self.emit(events, n + 1);
         Ok(Step::Advanced)
@@ -517,7 +529,12 @@ impl Syncer {
                 }
             }
         };
-        let removed = store.rollback(&self.shared.registry, new_next, self.view)?;
+        let removed = store.rollback(
+            &self.shared.registry,
+            &self.shared.aggs,
+            new_next,
+            self.view,
+        )?;
         warn!(
             rolled_back_to = new_next,
             from = next,

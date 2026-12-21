@@ -5,10 +5,10 @@ use std::ops::{Bound, RangeBounds};
 
 use alloy_primitives::{Address, B256};
 
-use crate::abi::FieldValue;
+use crate::abi::{EventSpec, FieldValue};
 use crate::builder::Shared;
 use crate::error::{Error, Result};
-use crate::store::{IndexKind, Scan, event_key, field_key};
+use crate::store::Selection;
 use crate::types::{Event, Typed, TypedEvent};
 
 /// A query over stored events. Created by [`ChainLite::events`](crate::ChainLite::events).
@@ -77,7 +77,7 @@ impl<'a> Query<'a> {
     /// Only events whose field `field` equals `value`. Can be called several times (AND).
     ///
     /// Fields declared `indexed` (the log's topics) are looked up in an index, so the query
-    /// is fast. Other fields (e.g. `value` of an ERC-20 `Transfer`) work too, but every event in
+    /// is fast; conditions on several indexed fields cost as much as the rarest value. Other fields (e.g. `value` of an ERC-20 `Transfer`) work too, but every event in
     /// the block range is decoded and compared — narrow it with [`blocks`](Self::blocks) or
     /// combine it with a condition on an indexed field. Values are compared as 32-byte words:
     /// `address`, `uintN`, `intN`, `bool`, `bytesN`; indexed `string`/`bytes` are stored as
@@ -107,28 +107,71 @@ impl<'a> Query<'a> {
 
     /// Runs the query.
     pub fn all(self) -> Result<Vec<Event>> {
-        let limit = self.limit;
-        self.run(limit)
+        let mut out = Vec::new();
+        self.for_each(|ev| {
+            out.push(ev);
+            Ok::<_, Error>(())
+        })?;
+        Ok(out)
+    }
+
+    /// Passes the matching events to `f` one at a time, so a result of any size needs little
+    /// memory. An error from `f` stops the query and is returned. Returns the number of
+    /// events passed.
+    ///
+    /// All events come from one snapshot of the file. The sync goes on meanwhile, but online
+    /// compaction waits for the query to end, and the sync then waits for the compaction.
+    /// `f` may run other queries on the same database.
+    ///
+    /// ```no_run
+    /// # fn run(db: chainlite::ChainLite) -> Result<(), Box<dyn std::error::Error>> {
+    /// use std::io::Write;
+    /// let mut out = std::io::BufWriter::new(std::fs::File::create("transfers.txt")?);
+    /// db.events("Transfer").for_each(|ev| {
+    ///     writeln!(out, "{} {:?}", ev.block_number, ev.uint("value"))?;
+    ///     Ok::<_, Box<dyn std::error::Error>>(())
+    /// })?;
+    /// # Ok(()) }
+    /// ```
+    pub fn for_each<E: From<Error>>(
+        self,
+        mut f: impl FnMut(Event) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, E> {
+        self.run(Some(&mut f))
     }
 
     /// The first matching event.
-    pub fn first(self) -> Result<Option<Event>> {
-        Ok(self.run(Some(1))?.into_iter().next())
+    pub fn first(mut self) -> Result<Option<Event>> {
+        self.limit = Some(self.limit.map_or(1, |l| l.min(1)));
+        Ok(self.all()?.into_iter().next())
     }
 
-    /// Number of matching events.
+    /// Number of matching events. Reads only the index when every condition is on an
+    /// `indexed` field.
     pub fn count(self) -> Result<usize> {
-        let limit = self.limit;
-        Ok(self.run(limit)?.len())
+        self.run::<Error>(None)
     }
 
-    fn run(self, limit: Option<usize>) -> Result<Vec<Event>> {
-        if let Some(e) = self.error {
-            return Err(e);
+    /// Names of the fields the selected events can have, in declaration order, each once:
+    /// the columns of a table of the results.
+    pub fn field_names(&self) -> Result<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        for (spec, _) in self.parts()? {
+            for n in (0..=u8::MAX).map_while(|i| spec.field_name(i)) {
+                if !names.iter().any(|x| x == n) {
+                    names.push(n.to_string());
+                }
+            }
         }
+        Ok(names)
+    }
+
+    /// The event signatures that can match, with the conditions by field position.
+    #[allow(clippy::type_complexity)]
+    fn parts(&self) -> Result<Vec<(&'a EventSpec, Vec<(u8, B256)>)>> {
         let reg = &self.shared.registry;
-        let mut specs: Vec<_> = match &self.name {
-            Some(name) => reg.specs_named(name).collect(),
+        let mut specs: Vec<&EventSpec> = match &self.name {
+            Some(name) => reg.all_specs().iter().filter(|s| s.name == *name).collect(),
             None => reg.all_specs().iter().collect(),
         };
         if let Some(sel) = self.selector {
@@ -139,60 +182,48 @@ impl<'a> Query<'a> {
         {
             return Err(Error::UnknownEvent(name.clone()));
         }
-        if self.from > self.to {
-            return Ok(Vec::new());
-        }
-
-        let mut scans = Vec::new();
+        let mut parts = Vec::new();
         for spec in specs {
-            let mut conds = Vec::with_capacity(self.eqs.len());
-            for (field, word) in &self.eqs {
-                match spec.field_index(field) {
-                    Some(i) => conds.push((i, *word)),
-                    None => break,
-                }
-            }
-            if conds.len() != self.eqs.len() {
-                continue; // this event lacks one of the fields
-            }
-            let sel = spec.selector;
-            let min_topics = self.shared.store.min_topics(&sel)?;
-            // Use the index of the first condition on an indexed field; other conditions (and
-            // conditions on non-indexed fields) are checked on the decoded events.
-            let indexed = conds
+            let conds: Option<Vec<(u8, B256)>> = self
+                .eqs
                 .iter()
-                .find(|(fi, _)| spec.field_always_indexed(*fi, min_topics));
-            scans.push(match indexed {
-                Some(&(fi, w)) => Scan {
-                    index: IndexKind::Field,
-                    lo: field_key(&sel, fi, &w, self.from, 0),
-                    hi: field_key(&sel, fi, &w, self.to, u64::MAX),
-                },
-                None => Scan {
-                    index: IndexKind::Event,
-                    lo: event_key(&sel, self.from, 0),
-                    hi: event_key(&sel, self.to, u64::MAX),
-                },
-            });
+                .map(|(field, word)| spec.field_index(field).map(|i| (i, *word)))
+                .collect();
+            // `None`: this event lacks one of the fields.
+            if let Some(conds) = conds {
+                parts.push((spec, conds));
+            }
         }
-        if scans.is_empty() {
-            let (field, _) = &self.eqs[0];
+        if parts.is_empty() {
             return Err(Error::UnknownField {
                 event: self.name.clone().unwrap_or_else(|| "*".into()),
-                field: field.clone(),
+                field: self.eqs.first().map(|e| e.0.clone()).unwrap_or_default(),
             });
         }
+        Ok(parts)
+    }
 
-        let contract = self.contract;
-        let eqs = self.eqs;
+    fn run<E: From<Error>>(
+        mut self,
+        f: Option<&mut dyn FnMut(Event) -> std::result::Result<(), E>>,
+    ) -> std::result::Result<usize, E> {
+        if let Some(e) = self.error.take() {
+            return Err(e.into());
+        }
+        let parts = self.parts()?;
+        if self.from > self.to {
+            return Ok(0);
+        }
+        let selection = Selection {
+            parts,
+            contract: self.contract,
+            blocks: (self.from, self.to),
+            reverse: self.reverse,
+            limit: self.limit,
+        };
         self.shared
             .store
-            .collect(reg, &scans, self.reverse, limit, |ev| {
-                contract.is_none_or(|c| ev.address == c)
-                    && eqs
-                        .iter()
-                        .all(|(f, w)| ev.get(f).and_then(|v| v.as_word()) == Some(*w))
-            })
+            .visit(&self.shared.registry, &selection, f)
     }
 }
 
@@ -279,6 +310,14 @@ impl<'a, E: TypedEvent> TypedQuery<'a, E> {
     /// Runs the query.
     pub fn all(self) -> Result<Vec<Typed<E>>> {
         self.inner.all()?.iter().map(Event::typed).collect()
+    }
+
+    /// See [`Query::for_each`].
+    pub fn for_each<X: From<Error>>(
+        self,
+        mut f: impl FnMut(Typed<E>) -> std::result::Result<(), X>,
+    ) -> std::result::Result<usize, X> {
+        self.inner.for_each(|ev| f(ev.typed()?))
     }
 
     /// The first matching event.

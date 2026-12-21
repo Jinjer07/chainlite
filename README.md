@@ -70,6 +70,8 @@ No RPC at hand? `cargo run --example offline_demo` runs everything against an in
   (topics, e.g. `from`/`to`) use an index; other single-word fields (e.g. `value`) are
   matched by scanning the block range.
 - **Subscriptions** to new and reverted events.
+- **Balances and aggregates**: token balances, sums and counts grouped by a field, kept up
+  to date during sync and undone on reorgs — see [Balances and aggregates](#balances-and-aggregates).
 - **Robust RPC handling**: adaptive `eth_getLogs` ranges (halve on "too many results", grow on
   success), exponential backoff on HTTP 429 / 5xx / network errors.
 - **Read-only mode** for scripts and test fixtures: `ChainLite::open_readonly("fixture.db")`.
@@ -91,6 +93,74 @@ for ev in q {
     println!("{} {:?} {:?}", ev.block_number, ev.uint("value"), ev.status);
 }
 ```
+
+Queries are lazy: `limit`, `first` and `newest_first` read only the events they return,
+conditions on several indexed fields are intersected in the index, and `count` does not
+touch the events when the index can answer. On a file of 300,000 transfers
+(`examples/query_bench.rs`):
+
+| query | 0.3.1 | now |
+|---|---:|---:|
+| `count()` | 277 ms | 9.5 ms |
+| newest 10 | 9.3 ms | 0.011 ms |
+| `from` + `to` | 30 ms | 0.16 ms |
+| `all()` | 277 ms | 291 ms |
+
+`for_each` passes events one at a time, for results that do not fit in memory:
+
+```rust
+db.events("Transfer").for_each(|ev| {
+    writeln!(out, "{} {:?}", ev.block_number, ev.uint("value"))?;
+    Ok::<_, Box<dyn std::error::Error>>(())
+})?;
+```
+
+## Balances and aggregates
+
+Derived tables are updated in the same transaction as the events, so they never disagree
+with them; a reorg subtracts what it removes.
+
+```rust
+use chainlite::{Aggregate, ChainLite};
+
+let db = ChainLite::open("usdc.db")
+    .rpc(rpc_url)
+    .watch(usdc, ["event Transfer(address indexed from, address indexed to, uint256 value)"])
+    .aggregate(Aggregate::balances("Transfer"))                        // +value to `to`, -value from `from`
+    .aggregate(Aggregate::sum("sent", "Transfer", "value").by("from")) // volume per sender
+    .aggregate(Aggregate::count("transfers", "Transfer"))              // per contract
+    .start()
+    .await?;
+
+let balance = db.balance(usdc, alice)?;                                // I256
+for row in db.aggregate("balances").contract(usdc).top(10)? {
+    println!("{} {}", row.key_address(), row.sum);
+}
+let n = db.aggregate("transfers").contract(usdc).total()?.map_or(0, |r| r.count);
+let alice_sent = db.aggregate("sent").contract(usdc).get(alice)?;
+
+// the same at the end of any past block of the file
+let then = db.balance_at(usdc, alice, 21_000_000)?;
+let sent_then = db.aggregate("sent").contract(usdc).get_at(alice, 21_000_000)?;
+```
+
+- Every row is keyed by contract and group, and holds a count and a signed 256-bit sum.
+- Balances come from the indexed history only. For true balances start the file at the
+  token's deployment; otherwise they are changes since the first block (and can be
+  negative, like the zero address's, which mints draw from).
+- Past values (`balance_at`, `get_at`, `total_at`) store nothing extra: the events after the
+  block are subtracted from the current row, so recent blocks are the fastest. The group
+  field must be `indexed`.
+- While the history of an added contract is loading, its rows are partial
+  (`wait_backfilled` waits for it).
+- Aggregates are part of the configuration, like watches: one added to an existing file is
+  computed from the stored events when it opens, a changed one is recomputed, one left out is
+  deleted. Dropping a watched contract recomputes them all.
+- `Aggregate::balances_of::<Transfer>()` takes a [`sol!`](#typed-events) event;
+  `balances_with("Transfer", "arg0", "arg1", "arg2")` suits short signatures.
+- Checked on mainnet: over 300 blocks of USDC (about 29,000 transfers) the stored balance
+  changes of the 47 largest and most active addresses, at the end and at two past blocks,
+  equalled those of `balanceOf` read with `eth_call` (`examples/balances_check.rs`).
 
 ## Typed events
 
@@ -133,7 +203,14 @@ cargo install --path crates/chainlite-cli
 chainlite sync  --db usdc.db --rpc $RPC --from-block 21000000 \
   --watch '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=event Transfer(address indexed from, address indexed to, uint256 value)'
 chainlite query --db usdc.db --event Transfer --where to=0x28C6… --limit 20 --csv
+chainlite query --db usdc.db --event Transfer --json > transfers.jsonl   # any size
 chainlite stats --db usdc.db
+
+# balances and aggregates: kept during sync, read offline
+chainlite sync --db usdc.db --rpc $RPC --watch '…' \
+  --balances Transfer --sum 'sent=Transfer.value by from' --count 'transfers=Transfer'
+chainlite balances  --db usdc.db --token 0xA0b8… --top 20      # or --holder 0x… [--at-block N]
+chainlite aggregate --db usdc.db sent --top 10 --csv           # no name: lists aggregates
 chainlite compact --db usdc.db     # stop `sync` first; shrinks the file in place
 
 # verified sync: headers from a local Helios node (the CLI is built with `verify`)
@@ -265,8 +342,10 @@ RPC ──► synchroniser ──► reorg detector ──► ABI decoder ──
 | `events`    | `(block, log_index)`                        | raw log                       |
 | `idx_event` | `selector ‖ block ‖ log_index`              | —                             |
 | `idx_field` | `selector ‖ field ‖ value ‖ block ‖ log_index` (indexed params only) | — |
+| `aggregates`| `hash(name) ‖ contract ‖ group`             | count, sum                    |
 
-Events, index entries and the cursor of a batch are committed in **one transaction**.
+Events, index entries, aggregate rows and the cursor of a batch are committed in **one
+transaction**.
 
 ### File size
 
@@ -305,7 +384,8 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 - **v0.2** ✓ — verification against trusted headers (`verify` feature).
 - **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
   new blocks over WebSocket (`ws` feature).
-- Later — derived tables (e.g. balances), several networks per file, CSV/Parquet export.
+- **v0.4** — balances, sums and counts kept during sync; lazy queries; streaming export.
+- Later — aggregates per day or hour, Parquet export, several networks per file.
 
 ## Development
 

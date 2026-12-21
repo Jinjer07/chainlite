@@ -60,6 +60,7 @@
 #![forbid(unsafe_code)]
 
 mod abi;
+mod aggregate;
 mod builder;
 mod error;
 #[cfg(feature = "ws")]
@@ -75,6 +76,7 @@ mod types;
 pub mod verify;
 
 pub use abi::FieldValue;
+pub use aggregate::{Aggregate, AggregateQuery, AggregateRow};
 pub use builder::{Builder, ChainLite, Subscription, TypedSubscription};
 pub use error::{Error, Result, RpcError};
 pub use query::{Query, TypedQuery};
