@@ -1,27 +1,28 @@
 //! The [`ChainLite`] handle, its [`Builder`] and [`Subscription`]s.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use alloy_primitives::Address;
+use alloy_primitives::{Address, B256};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::abi::{Registry, WatchSpec};
+use crate::abi::{EventSpec, Registry, WatchSpec};
 use crate::error::{Error, Result, RpcError};
 use crate::query::Query;
 use crate::rpc::{HttpRpc, Rpc};
-use crate::store::{CompactMode, CompactReport, Stats, Store};
+use crate::store::{BackfillJob, CompactMode, CompactReport, Meta, Stats, Store};
 use crate::sync::{SyncConfig, Syncer};
 use crate::types::{Finality, Notification, SyncStatus};
 
 /// State shared by the handle, the queries and the background synchroniser.
 pub(crate) struct Shared {
     pub store: Store,
-    pub registry: Registry,
+    pub registry: Arc<Registry>,
     pub notify: broadcast::Sender<Notification>,
     pub status: watch::Sender<SyncStatus>,
     pub chain_id: u64,
@@ -109,7 +110,7 @@ impl ChainLite {
         });
         let shared = Arc::new(Shared {
             store,
-            registry,
+            registry: Arc::new(registry),
             notify,
             status,
             chain_id: meta.chain_id,
@@ -178,6 +179,15 @@ impl ChainLite {
     /// Waits until every block up to and including `block` is in the database.
     pub async fn wait_for_block(&self, block: u64) -> Result<SyncStatus> {
         self.wait_until(|s| s.next_block > block).await
+    }
+
+    /// Waits until the history of contracts added to this file has been downloaded
+    /// (see [`Builder::watch_from`]). Returns at once if there is none.
+    pub async fn wait_backfilled(&self) -> Result<SyncStatus> {
+        if self.shared().store.backfill_jobs()?.is_empty() {
+            return Ok(self.status());
+        }
+        self.wait_until(|s| !s.backfilling).await
     }
 
     /// Waits until the database has caught up with the chain (per the finality setting).
@@ -262,6 +272,8 @@ pub struct Builder {
     max_range: u64,
     reorg_window: u64,
     compact_every: Option<(Duration, CompactMode)>,
+    watch_from: HashMap<Address, u64>,
+    drop_unwatched: bool,
     #[cfg(feature = "verify")]
     trusted: Option<Trusted>,
 }
@@ -299,6 +311,8 @@ impl Builder {
             max_range: 50_000,
             reorg_window: 64,
             compact_every: None,
+            watch_from: HashMap::new(),
+            drop_unwatched: false,
             #[cfg(feature = "verify")]
             trusted: None,
         }
@@ -333,6 +347,31 @@ impl Builder {
                 signatures: sigs,
             }),
         }
+        self
+    }
+
+    /// Like [`watch`](Self::watch), and if this contract's events are new to an existing file,
+    /// downloads their history from `block` instead of from the file's first block.
+    ///
+    /// Events added to an existing file are back-filled in the background, while the main
+    /// sync goes on; [`Stats::backfill`](crate::Stats::backfill) shows the progress and
+    /// [`ChainLite::wait_backfilled`] waits for it. Ignored when the file is created.
+    pub fn watch_from<I, S>(self, address: Address, events: I, block: u64) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut b = self.watch(address, events);
+        b.watch_from.insert(address, block);
+        b
+    }
+
+    /// Allows reopening a file with fewer watched events than it holds: the events of the
+    /// contracts and events no longer watched (or whose signature changed) are deleted.
+    /// Without it such a start fails with [`Error::Unwatched`], so data is never dropped by
+    /// accident.
+    pub fn drop_unwatched(mut self) -> Self {
+        self.drop_unwatched = true;
         self
     }
 
@@ -420,8 +459,108 @@ impl Builder {
         self
     }
 
-    /// Opens the file, checks it matches the network and the configuration, and starts the
+    /// Brings the watch list of an existing file in line with this configuration.
+    fn reconfigure(
+        watches: &[WatchSpec],
+        watch_from: &HashMap<Address, u64>,
+        drop_unwatched: bool,
+        store: &Store,
+        meta: &Meta,
+        registry: &Registry,
+    ) -> Result<()> {
+        let old = Registry::new(&meta.watches)?;
+        let (old_pairs, new_pairs) = (old.pair_specs(), registry.pair_specs());
+        let removed: Vec<(Address, B256)> = old_pairs
+            .iter()
+            .filter(|(k, c)| new_pairs.get(k) != Some(c))
+            .map(|(k, _)| *k)
+            .collect();
+        let added: HashSet<(Address, B256)> = new_pairs
+            .iter()
+            .filter(|(k, c)| old_pairs.get(k) != Some(c))
+            .map(|(k, _)| *k)
+            .collect();
+        if removed.is_empty() && added.is_empty() {
+            return Ok(());
+        }
+        if !removed.is_empty() && !drop_unwatched {
+            let names = removed
+                .iter()
+                .map(|(a, s)| match old.spec(s) {
+                    Some(spec) => format!("{a} {}", spec.name),
+                    None => format!("{a} {s}"),
+                })
+                .collect();
+            return Err(Error::Unwatched(names));
+        }
+
+        // Pending back-fills keep only the pairs that are still watched unchanged.
+        let keep = |w: &WatchSpec, sig: &String| {
+            EventSpec::parse(sig).is_ok_and(|e| {
+                !removed.contains(&(w.address, e.selector))
+                    && !added.contains(&(w.address, e.selector))
+            })
+        };
+        let mut jobs: Vec<BackfillJob> = store
+            .backfill_jobs()?
+            .into_iter()
+            .filter_map(|mut j| {
+                for w in &mut j.watches {
+                    let w2 = w.clone();
+                    w.signatures.retain(|sig| keep(&w2, sig));
+                }
+                j.watches.retain(|w| !w.signatures.is_empty());
+                (!j.watches.is_empty()).then_some(j)
+            })
+            .collect();
+
+        // New pairs: their history below the main cursor, grouped by first block.
+        let (start, _) = store.start_and_pruned()?;
+        let mut by_start: BTreeMap<u64, Vec<WatchSpec>> = BTreeMap::new();
+        for w in watches {
+            let from = watch_from.get(&w.address).copied().unwrap_or(start);
+            for sig in &w.signatures {
+                if !added.contains(&(w.address, EventSpec::parse(sig)?.selector)) {
+                    continue;
+                }
+                let group = by_start.entry(from).or_default();
+                match group.iter_mut().find(|g| g.address == w.address) {
+                    Some(g) => g.signatures.push(sig.clone()),
+                    None => group.push(WatchSpec {
+                        address: w.address,
+                        signatures: vec![sig.clone()],
+                    }),
+                }
+            }
+        }
+        for (from, watches) in by_start {
+            if from < meta.next_block {
+                jobs.push(BackfillJob {
+                    watches,
+                    next: from,
+                    end: meta.next_block,
+                });
+            }
+        }
+
+        let mut watches = watches.to_vec();
+        watches.sort_by_key(|w| w.address);
+        let deleted = store.reconfigure(&old, registry, &removed, &watches, jobs)?;
+        info!(
+            added = added.len(),
+            removed = removed.len(),
+            deleted_events = deleted,
+            "watch list changed"
+        );
+        Ok(())
+    }
+
+    /// Opens the file, checks it matches the network, and starts the
     /// background synchroniser. Returns as soon as the file is ready to be queried.
+    ///
+    /// Reopening with more watched events than the file holds is fine: their history is
+    /// downloaded in the background (see [`watch_from`](Self::watch_from)). Fewer needs
+    /// [`drop_unwatched`](Self::drop_unwatched).
     pub async fn start(self) -> Result<ChainLite> {
         let registry = Registry::new(&self.watches)?;
         let rpc: Arc<dyn Rpc> = match self.client {
@@ -453,9 +592,14 @@ impl Builder {
                         rpc: chain_id,
                     });
                 }
-                if Registry::new(&meta.watches)?.canonical() != registry.canonical() {
-                    return Err(Error::ConfigMismatch);
-                }
+                Self::reconfigure(
+                    &self.watches,
+                    &self.watch_from,
+                    self.drop_unwatched,
+                    &store,
+                    &meta,
+                    &registry,
+                )?;
                 info!(next_block = meta.next_block, "resuming");
             }
             None => {
@@ -483,11 +627,12 @@ impl Builder {
         let (notify, _) = broadcast::channel(4096);
         let (status, _) = watch::channel(SyncStatus {
             next_block,
+            backfilling: !store.backfill_jobs()?.is_empty(),
             ..Default::default()
         });
         let shared = Arc::new(Shared {
             store,
-            registry,
+            registry: Arc::new(registry),
             notify,
             status,
             chain_id,

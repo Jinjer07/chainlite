@@ -4,6 +4,23 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- Changing the watch list of an existing file. Added contracts and events are back-filled
+  in the background while the main sync goes on, resumable across restarts and safe under
+  reorgs (and verified with the `verify` feature). `Builder::watch_from` picks where their
+  history starts; `Stats::backfill`, `SyncStatus::backfilling` and
+  `ChainLite::wait_backfilled` show and await the progress.
+- `Builder::drop_unwatched` deletes the events of contracts and events left out of the
+  configuration.
+- CLI: `sync --new-from BLOCK`, `sync --drop-unwatched`; `stats` shows history still loading.
+
+### Changed
+- **Breaking:** `Error::ConfigMismatch` is replaced by `Error::Unwatched(names)`, returned
+  only when watched events are left out. Adding watches no longer fails.
+- `Stats` and `SyncStatus` have new fields.
+- Files with history still loading should not be opened by ChainLite 0.2 or older: it
+  would not finish loading it.
+
 ## [0.2.0] — 2026-12-21
 
 ### Added

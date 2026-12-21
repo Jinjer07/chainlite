@@ -46,6 +46,13 @@ enum Cmd {
         /// `eth_getBlockReceipts`. Repeatable for fallbacks.
         #[arg(long = "verify-rpc")]
         verify_rpc: Vec<String>,
+        /// For `--watch` entries new to an existing file: download their history from this
+        /// block instead of from the file's first block. It loads in the background.
+        #[arg(long)]
+        new_from: Option<u64>,
+        /// Allow leaving out contracts or events the file holds: their events are deleted.
+        #[arg(long)]
+        drop_unwatched: bool,
     },
     /// Query stored events (no network access).
     Query {
@@ -123,6 +130,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             once,
             compact_every,
             verify_rpc,
+            new_from,
+            drop_unwatched,
         } => {
             let mut b = ChainLite::open(db).finality(parse_finality(&finality)?);
             for url in rpc {
@@ -132,7 +141,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let (addr, sig) = w
                     .split_once('=')
                     .ok_or("--watch expects ADDRESS=SIGNATURE")?;
-                b = b.watch(addr.trim().parse()?, [sig.trim()]);
+                b = match new_from {
+                    Some(n) => b.watch_from(addr.trim().parse()?, [sig.trim()], n),
+                    None => b.watch(addr.trim().parse()?, [sig.trim()]),
+                };
+            }
+            if drop_unwatched {
+                b = b.drop_unwatched();
             }
             if let Some(n) = from_block {
                 b = b.from_block(n);
@@ -147,6 +162,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let mut sub = db.subscribe_all();
             if once {
                 let st = db.wait_synced().await?;
+                db.wait_backfilled().await?;
                 println!("synced up to block {}", st.next_block.saturating_sub(1));
                 return Ok(());
             }
@@ -234,6 +250,15 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 s.verified_from
                     .map_or("no".into(), |b| format!("from block {b}"))
             );
+            for bf in &s.backfill {
+                let contracts: Vec<String> = bf.contracts.iter().map(|a| a.to_string()).collect();
+                println!(
+                    "loading      history of {}: next block {}, done at {}",
+                    contracts.join(", "),
+                    bf.next_block,
+                    bf.end_block
+                );
+            }
         }
     }
     Ok(())

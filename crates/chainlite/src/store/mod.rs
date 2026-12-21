@@ -49,6 +49,29 @@ mod meta_key {
     pub const START_BLOCK: &str = "start_block";
     /// Every event at or above this block was verified against a trusted header.
     pub const VERIFIED_FROM: &str = "verified_from";
+    /// JSON list of [`super::BackfillJob`]: watches added to an existing file whose history
+    /// below the main cursor is still being downloaded.
+    pub const BACKFILL: &str = "backfill";
+}
+
+/// History of watches added to an existing file: `next..end` still to be downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BackfillJob {
+    pub watches: Vec<WatchSpec>,
+    pub next: u64,
+    pub end: u64,
+}
+
+/// Progress of downloading the history of contracts added to an existing file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Backfill {
+    /// Contracts being back-filled.
+    pub contracts: Vec<Address>,
+    /// Next block to download.
+    pub next_block: u64,
+    /// The history ends here: from this block on the main sync covers the contracts.
+    pub end_block: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +193,9 @@ pub struct Stats {
     /// Every event at or above this block was verified against a trusted block header
     /// (`verify` feature). `None`: the latest sync did not verify.
     pub verified_from: Option<u64>,
+    /// History of contracts added to this file that is still being downloaded. Until it is
+    /// done, queries miss their events below each `end_block`.
+    pub backfill: Vec<Backfill>,
 }
 
 pub(crate) struct Store {
@@ -420,6 +446,15 @@ impl Store {
             head: view.head,
             finalized: view.finalized,
             verified_from: self.meta_u64(meta_key::VERIFIED_FROM)?,
+            backfill: self
+                .backfill_jobs()?
+                .into_iter()
+                .map(|j| Backfill {
+                    contracts: j.watches.iter().map(|w| w.address).collect(),
+                    next_block: j.next,
+                    end_block: j.end,
+                })
+                .collect(),
         })
     }
 
@@ -463,7 +498,7 @@ impl Store {
     ) -> Result<Vec<Event>> {
         let header_ts: BTreeMap<u64, u64> =
             headers.iter().map(|h| (h.number, h.timestamp)).collect();
-        let mut out = Vec::with_capacity(logs.len());
+        let out;
         let mut event_blocks: BTreeMap<u64, (B256, Option<u64>)> = BTreeMap::new();
         let mut min_topics: BTreeMap<B256, usize> = BTreeMap::new();
         let db = self.db();
@@ -475,44 +510,17 @@ impl Store {
             let mut blocks = txn.open_table(BLOCKS)?;
             let mut meta = txn.open_table(META)?;
 
-            for log in logs {
-                let Some(sel) = log.topics.first().copied() else {
-                    continue;
-                };
-                let Some(spec) = reg.spec(&sel) else { continue };
-                let fields = match spec.decode(&log.topics, &log.data) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        warn!(block = log.block_number, log_index = log.log_index, error = %e, "skipping undecodable log");
-                        continue;
-                    }
-                };
-                let (b, i) = (log.block_number, log.log_index);
-                let ts = log.block_timestamp.or_else(|| header_ts.get(&b).copied());
-                let stored = StoredLog::from_raw(log, ts);
-                events.insert((b, i), postcard::to_allocvec(&stored)?.as_slice())?;
-                idx_event.insert(keys::event_key(&sel, b, i).as_slice(), ())?;
-                for (fi, w) in spec.index_words(&log.topics) {
-                    idx_field.insert(keys::field_key(&sel, fi, &w, b, i).as_slice(), ())?;
-                }
-                let n = log.topics.len();
-                min_topics
-                    .entry(sel)
-                    .and_modify(|m| *m = (*m).min(n))
-                    .or_insert(n);
-                event_blocks.insert(b, (log.block_hash, ts));
-                out.push(Event {
-                    name: spec.name.clone(),
-                    address: log.address,
-                    block_number: b,
-                    block_hash: log.block_hash,
-                    block_timestamp: ts,
-                    tx_hash: log.tx_hash,
-                    log_index: i,
-                    fields,
-                    status: Status::compute(b, view.head, view.finalized),
-                });
-            }
+            out = write_logs(
+                reg,
+                logs,
+                &header_ts,
+                view,
+                &mut events,
+                &mut idx_event,
+                &mut idx_field,
+                &mut event_blocks,
+                &mut min_topics,
+            )?;
             for h in headers {
                 let rec = BlockRec {
                     hash: h.hash.0,
@@ -534,16 +542,7 @@ impl Store {
                 }
             }
 
-            for (sel, n) in min_topics {
-                let key = min_topics_key(&sel);
-                let old = meta
-                    .get(key.as_str())?
-                    .map(|v| bytes_u64(v.value()))
-                    .transpose()?;
-                if old.is_none_or(|o| (n as u64) < o) {
-                    meta.insert(key.as_str(), u64_bytes(n as u64).as_slice())?;
-                }
-            }
+            lower_min_topics(&mut meta, min_topics)?;
             meta.insert(meta_key::NEXT_BLOCK, u64_bytes(next_block).as_slice())?;
             write_view(&mut meta, view)?;
 
@@ -609,11 +608,151 @@ impl Store {
             if verified.is_some_and(|v| v > new_next) {
                 meta.insert(meta_key::VERIFIED_FROM, u64_bytes(new_next).as_slice())?;
             }
+            // Back-fill stops where the main sync now starts again; it covers the rest.
+            let mut jobs = jobs_in(&meta)?;
+            for j in &mut jobs {
+                j.end = j.end.min(new_next);
+            }
+            jobs.retain(|j| j.next < j.end);
+            put_jobs(&mut meta, &jobs)?;
             meta.insert(meta_key::NEXT_BLOCK, u64_bytes(new_next).as_slice())?;
             write_view(&mut meta, view)?;
         }
         txn.commit()?;
         Ok(removed)
+    }
+
+    pub fn backfill_jobs(&self) -> Result<Vec<BackfillJob>> {
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let meta = txn.open_table(META)?;
+        jobs_in(&meta)
+    }
+
+    /// Changes the watch list of an existing file in one transaction: deletes the events of
+    /// `removed` (contract, selector) pairs, decoded with `old`, the registry they were stored
+    /// with; stores `watches`; replaces the back-fill list with `jobs`. Returns the number of
+    /// deleted events.
+    pub fn reconfigure(
+        &self,
+        old: &Registry,
+        new: &Registry,
+        removed: &[(Address, B256)],
+        watches: &[WatchSpec],
+        jobs: Vec<BackfillJob>,
+    ) -> Result<u64> {
+        let watch = serde_json::to_vec(watches).map_err(|e| Error::Storage(e.to_string()))?;
+        let mut deleted = 0;
+        let db = self.db();
+        let txn = db.begin_write()?;
+        {
+            let mut events = txn.open_table(EVENTS)?;
+            let mut idx_event = txn.open_table(IDX_EVENT)?;
+            let mut idx_field = txn.open_table(IDX_FIELD)?;
+            let mut meta = txn.open_table(META)?;
+            for (address, sel) in removed {
+                let prefix = keys::event_prefix(sel);
+                let mut hi = prefix.clone();
+                hi.extend_from_slice(&[0xff; 16]);
+                let keys: Vec<(u64, u64)> = idx_event
+                    .range(prefix.as_slice()..=hi.as_slice())?
+                    .map(|item| item.map(|(k, _)| keys::tail_key(k.value())))
+                    .collect::<std::result::Result<_, _>>()?;
+                for (b, i) in keys {
+                    let Some(v) = events.get((b, i))? else {
+                        continue;
+                    };
+                    let stored: StoredLog = postcard::from_bytes(v.value())?;
+                    drop(v);
+                    if Address::from(stored.address) != *address {
+                        continue;
+                    }
+                    events.remove((b, i))?;
+                    idx_event.remove(keys::event_key(sel, b, i).as_slice())?;
+                    if let Some(spec) = old.spec(sel) {
+                        for (fi, w) in spec.index_words(&stored.topics()) {
+                            idx_field.remove(keys::field_key(sel, fi, &w, b, i).as_slice())?;
+                        }
+                    }
+                    deleted += 1;
+                }
+                if new.spec(sel).is_none() {
+                    meta.remove(min_topics_key(sel).as_str())?;
+                }
+            }
+            put_jobs(&mut meta, &jobs)?;
+            meta.insert(meta_key::WATCH, watch.as_slice())?;
+        }
+        txn.commit()?;
+        Ok(deleted)
+    }
+
+    /// Writes back-filled logs of the first job's watches and moves that job to `job_next`
+    /// (dropping it when done), atomically. The main cursor is not touched.
+    pub fn apply_backfill(
+        &self,
+        reg: &Registry,
+        job: &BackfillJob,
+        logs: &[RawLog],
+        job_next: u64,
+        view: ChainView,
+    ) -> Result<Vec<Event>> {
+        let header_ts = BTreeMap::new();
+        let mut event_blocks: BTreeMap<u64, (B256, Option<u64>)> = BTreeMap::new();
+        let mut min_topics: BTreeMap<B256, usize> = BTreeMap::new();
+        let out;
+        let db = self.db();
+        let txn = db.begin_write()?;
+        {
+            let mut events = txn.open_table(EVENTS)?;
+            let mut idx_event = txn.open_table(IDX_EVENT)?;
+            let mut idx_field = txn.open_table(IDX_FIELD)?;
+            let mut blocks = txn.open_table(BLOCKS)?;
+            let mut meta = txn.open_table(META)?;
+            let mut jobs = jobs_in(&meta)?;
+            if jobs.first() != Some(job) {
+                return Err(Error::Inconsistent("back-fill job changed".into()));
+            }
+            out = write_logs(
+                reg,
+                logs,
+                &header_ts,
+                view,
+                &mut events,
+                &mut idx_event,
+                &mut idx_field,
+                &mut event_blocks,
+                &mut min_topics,
+            )?;
+            for (b, (hash, ts)) in &event_blocks {
+                let existing: Option<BlockRec> = blocks
+                    .get(*b)?
+                    .map(|v| postcard::from_bytes(v.value()))
+                    .transpose()?;
+                let rec = match existing {
+                    Some(r) => BlockRec {
+                        has_events: true,
+                        ..r
+                    },
+                    None => BlockRec {
+                        hash: hash.0,
+                        parent: None,
+                        timestamp: *ts,
+                        has_events: true,
+                    },
+                };
+                blocks.insert(*b, postcard::to_allocvec(&rec)?.as_slice())?;
+            }
+            lower_min_topics(&mut meta, min_topics)?;
+            if job_next >= jobs[0].end {
+                jobs.remove(0);
+            } else {
+                jobs[0].next = job_next;
+            }
+            put_jobs(&mut meta, &jobs)?;
+        }
+        txn.commit()?;
+        Ok(out)
     }
 
     /// Runs index scans in one read snapshot, loads matching events in key order and keeps
@@ -679,6 +818,97 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+fn jobs_in(meta: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Vec<BackfillJob>> {
+    match meta.get(meta_key::BACKFILL)? {
+        None => Ok(Vec::new()),
+        Some(v) => serde_json::from_slice(v.value())
+            .map_err(|e| Error::Storage(format!("corrupted back-fill list: {e}"))),
+    }
+}
+
+fn put_jobs(meta: &mut redb::Table<&str, &[u8]>, jobs: &[BackfillJob]) -> Result<()> {
+    if jobs.is_empty() {
+        meta.remove(meta_key::BACKFILL)?;
+    } else {
+        let v = serde_json::to_vec(jobs).map_err(|e| Error::Storage(e.to_string()))?;
+        meta.insert(meta_key::BACKFILL, v.as_slice())?;
+    }
+    Ok(())
+}
+
+fn lower_min_topics(
+    meta: &mut redb::Table<&str, &[u8]>,
+    min_topics: BTreeMap<B256, usize>,
+) -> Result<()> {
+    for (sel, n) in min_topics {
+        let key = min_topics_key(&sel);
+        let old = meta
+            .get(key.as_str())?
+            .map(|v| bytes_u64(v.value()))
+            .transpose()?;
+        if old.is_none_or(|o| (n as u64) < o) {
+            meta.insert(key.as_str(), u64_bytes(n as u64).as_slice())?;
+        }
+    }
+    Ok(())
+}
+
+/// Inserts logs with their index entries; collects the blocks they are in and the smallest
+/// topic count per event. Returns the decoded events.
+#[allow(clippy::too_many_arguments)]
+fn write_logs(
+    reg: &Registry,
+    logs: &[RawLog],
+    header_ts: &BTreeMap<u64, u64>,
+    view: ChainView,
+    events: &mut redb::Table<(u64, u64), &[u8]>,
+    idx_event: &mut redb::Table<&[u8], ()>,
+    idx_field: &mut redb::Table<&[u8], ()>,
+    event_blocks: &mut BTreeMap<u64, (B256, Option<u64>)>,
+    min_topics: &mut BTreeMap<B256, usize>,
+) -> Result<Vec<Event>> {
+    let mut out = Vec::with_capacity(logs.len());
+    for log in logs {
+        let Some(sel) = log.topics.first().copied() else {
+            continue;
+        };
+        let Some(spec) = reg.spec(&sel) else { continue };
+        let fields = match spec.decode(&log.topics, &log.data) {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(block = log.block_number, log_index = log.log_index, error = %e, "skipping undecodable log");
+                continue;
+            }
+        };
+        let (b, i) = (log.block_number, log.log_index);
+        let ts = log.block_timestamp.or_else(|| header_ts.get(&b).copied());
+        let stored = StoredLog::from_raw(log, ts);
+        events.insert((b, i), postcard::to_allocvec(&stored)?.as_slice())?;
+        idx_event.insert(keys::event_key(&sel, b, i).as_slice(), ())?;
+        for (fi, w) in spec.index_words(&log.topics) {
+            idx_field.insert(keys::field_key(&sel, fi, &w, b, i).as_slice(), ())?;
+        }
+        let n = log.topics.len();
+        min_topics
+            .entry(sel)
+            .and_modify(|m| *m = (*m).min(n))
+            .or_insert(n);
+        event_blocks.insert(b, (log.block_hash, ts));
+        out.push(Event {
+            name: spec.name.clone(),
+            address: log.address,
+            block_number: b,
+            block_hash: log.block_hash,
+            block_timestamp: ts,
+            tx_hash: log.tx_hash,
+            log_index: i,
+            fields,
+            status: Status::compute(b, view.head, view.finalized),
+        });
+    }
+    Ok(out)
 }
 
 fn min_topics_key(sel: &B256) -> String {

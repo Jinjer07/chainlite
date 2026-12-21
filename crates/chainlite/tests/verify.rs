@@ -258,3 +258,67 @@ async fn reopening_without_verification_clears_the_mark() {
     assert_eq!(db.stats().unwrap().verified_from, Some(11));
     db.shutdown().await;
 }
+
+#[tokio::test]
+async fn backfill_of_an_added_contract_is_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v.db");
+    let chain = build_chain(40);
+    let db = ChainLite::open(&path)
+        .rpc_client(chain.clone())
+        .verify_with(chain.clone())
+        .watch(OTHER, [TRANSFER])
+        .from_block(0)
+        .block_range(8, 8)
+        .poll_interval(Duration::from_millis(5))
+        .start()
+        .await
+        .unwrap();
+    wait(&db, 40).await;
+    db.shutdown().await;
+
+    // TOKEN is added; its history comes from a lying RPC at block 10.
+    chain.tamper(
+        10,
+        2,
+        Some(Bytes::from(U256::from(9u64).to_be_bytes::<32>())),
+    );
+    let db = ChainLite::open(&path)
+        .rpc_client(chain.clone())
+        .verify_with(chain.clone())
+        .watch(OTHER, [TRANSFER])
+        .watch(TOKEN, [TRANSFER])
+        .block_range(8, 8)
+        .poll_interval(Duration::from_millis(5))
+        .start()
+        .await
+        .unwrap();
+    let err = wait_rejected(&db).await;
+    assert!(err.contains("block 10"), "{err}");
+    let job = db.stats().unwrap().backfill;
+    assert!(job[0].next_block <= 10, "{job:?}");
+    assert_eq!(
+        db.events("Transfer")
+            .contract(TOKEN)
+            .blocks(10..)
+            .count()
+            .unwrap(),
+        0
+    );
+
+    chain.untamper();
+    tokio::time::timeout(TIMEOUT, db.wait_backfilled())
+        .await
+        .unwrap()
+        .unwrap();
+    let token: Vec<(u64, u64)> = db
+        .events("Transfer")
+        .contract(TOKEN)
+        .all()
+        .unwrap()
+        .iter()
+        .map(|e| e.key())
+        .collect();
+    assert_eq!(token, direct(&chain));
+    db.shutdown().await;
+}

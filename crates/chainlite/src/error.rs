@@ -32,12 +32,15 @@ pub enum Error {
         rpc: u64,
     },
 
-    /// The watched contracts / events differ from the ones the file was built with.
+    /// The configuration no longer watches events this file holds (a contract or event was
+    /// left out, or its signature changed). Watch them again, or call
+    /// [`Builder::drop_unwatched`](crate::Builder::drop_unwatched) to delete their events.
     #[error(
-        "watched contracts or events differ from the ones this database was built with; \
-         use another file or delete this one to resync"
+        "the file holds events that are no longer watched: {}; watch them again, or allow \
+         deleting their events (Builder::drop_unwatched, CLI --drop-unwatched)",
+        .0.join(", ")
     )]
-    ConfigMismatch,
+    Unwatched(Vec<String>),
 
     /// An event signature could not be parsed.
     #[error("invalid event signature `{signature}`: {reason}")]

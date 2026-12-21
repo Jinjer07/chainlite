@@ -105,6 +105,38 @@ chainlite compact --db usdc.db     # stop `sync` first; shrinks the file in plac
 chainlite sync --db usdc.db --rpc $RPC --verify-rpc http://127.0.0.1:8545 --watch '…'
 ```
 
+## Changing what you watch
+
+The watch list of a file is not fixed. Reopen it with more contracts or events and their
+history is downloaded in the background while the main sync keeps following the chain:
+
+```rust,ignore
+let db = ChainLite::open("tokens.db")
+    .rpc(url)
+    .watch(usdc, [TRANSFER])                       // already in the file
+    .watch(usdt, [TRANSFER])                       // new: history from the file's first block
+    .watch_from(dai, [TRANSFER], 21_000_000)       // new: history from block 21 000 000
+    .start()
+    .await?;
+db.wait_backfilled().await?;                       // optional: until the history is in
+```
+
+`stats().backfill` shows the progress, and it survives restarts. Until it is done, queries
+for the new contracts miss their older events. Reorgs are handled as usual: history is only
+written while the stored chain tip is still canonical.
+
+Leaving a contract or event out is refused with `Error::Unwatched`, so data is never lost by
+accident; `.drop_unwatched()` deletes its events. Changing an event's parameter names or
+`indexed` flags counts as removing it and adding it again (its history is reloaded).
+
+```sh
+chainlite sync --db tokens.db --rpc $RPC --watch "$USDC" --watch "$USDT" --new-from 21000000
+chainlite sync --db tokens.db --rpc $RPC --watch "$USDC" --drop-unwatched   # USDT removed
+```
+
+Checked on mainnet: a file of USDC transfers reopened with USDT; both match `eth_getLogs`
+exactly (5,877 and 7,060 events over 63 blocks).
+
 ## Verification
 
 An RPC provider can return events that never happened, change their values or leave some
@@ -199,8 +231,7 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 ## Limitations
 
 - Without the `verify` feature, trusts the RPC provider.
-- One network per file; the watched contracts are fixed when the file is created
-  (changing them requires a new file).
+- One network per file.
 - Reorgs deeper than the stored history (128 recent blocks) stop the sync with
   `Error::DeepReorg`; use `Finality::Confirmations` or `Finalized` on chains where that matters.
 - Polling only (no WebSocket subscriptions yet). No WASM.
@@ -208,8 +239,9 @@ from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 ## Roadmap
 
 - **v0.2** ✓ — verification against trusted headers (`verify` feature).
-- **v0.3** — several networks per file, derived tables (e.g. balances), CSV/Parquet export,
-  typed events via alloy's `sol!`.
+- **v0.3** — ✓ changing the watch list of an existing file; typed events via alloy's `sol!`;
+  WebSocket head subscription.
+- Later — derived tables (e.g. balances), several networks per file, CSV/Parquet export.
 
 ## Development
 

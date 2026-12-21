@@ -1,7 +1,7 @@
 //! Event signatures: parsing, decoding and the per-database registry.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alloy_dyn_abi::{DynSolValue, EventExt};
 use alloy_json_abi::Event as AbiEvent;
@@ -202,22 +202,6 @@ impl Registry {
         })
     }
 
-    /// A string that only changes when the set of indexed data changes.
-    pub fn canonical(&self) -> String {
-        let mut items: Vec<String> = self
-            .pairs
-            .iter()
-            .map(|(a, s)| {
-                format!(
-                    "{a}:{}",
-                    self.spec(s).map(EventSpec::canonical).unwrap_or_default()
-                )
-            })
-            .collect();
-        items.sort();
-        items.join(";")
-    }
-
     pub fn addresses(&self) -> &[Address] {
         &self.addresses
     }
@@ -238,13 +222,25 @@ impl Registry {
         &self.specs
     }
 
-    /// Whether a log belongs to a watched (contract, event) pair.
     /// Watched (contract, event selector) pairs.
     #[cfg_attr(not(feature = "verify"), allow(dead_code))]
     pub fn pairs(&self) -> impl Iterator<Item = (Address, B256)> + '_ {
         self.pairs.iter().copied()
     }
 
+    /// Each watched (contract, selector) pair with the canonical form of its event, which
+    /// changes when parameter names or indexing change.
+    pub fn pair_specs(&self) -> BTreeMap<(Address, B256), String> {
+        self.pairs
+            .iter()
+            .map(|&(a, s)| {
+                let c = self.spec(&s).map(EventSpec::canonical).unwrap_or_default();
+                ((a, s), c)
+            })
+            .collect()
+    }
+
+    /// Whether a log belongs to a watched (contract, event) pair.
     pub fn accepts(&self, log: &RawLog) -> bool {
         log.topics
             .first()

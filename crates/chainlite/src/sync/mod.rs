@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
+use crate::abi::Registry;
 use crate::builder::Shared;
 use crate::error::{Error, Result, RpcError};
 use crate::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
@@ -89,11 +90,7 @@ impl Syncer {
     }
 
     fn filter(&self, blocks: BlockSelector) -> LogFilter {
-        LogFilter {
-            addresses: self.shared.registry.addresses().to_vec(),
-            topic0: self.shared.registry.selectors().to_vec(),
-            blocks,
-        }
+        filter_for(&self.shared.registry, blocks)
     }
 
     async fn step(&mut self) -> Result<Step> {
@@ -138,7 +135,8 @@ impl Syncer {
                 self.handle_reorg().await?;
                 return Ok(Step::Advanced);
             }
-            return Ok(Step::Idle);
+            // Nothing new on the chain: download history of newly added contracts meanwhile.
+            return self.backfill_added(next).await;
         }
 
         let safe = match self.cfg.finality {
@@ -171,26 +169,9 @@ impl Syncer {
             self.handle_reorg().await?;
             return Ok(Step::Advanced);
         }
-        let filter = self.filter(BlockSelector::Range { from, to });
-        let logs = match call(&*self.rpc, |r| r.logs(&filter)).await {
-            Ok(logs) => logs,
-            Err(RpcError::TooManyResults(msg)) => {
-                if from == to {
-                    return Err(Error::Rpc(RpcError::TooManyResults(format!(
-                        "block {from} alone exceeds the provider limit: {msg}"
-                    ))));
-                }
-                let tried = to - from + 1;
-                self.ceiling = Some(self.ceiling.map_or(tried, |c| c.min(tried)));
-                self.successes_at_ceiling = 0;
-                self.range = (to - from).div_ceil(2).max(1);
-                debug!(
-                    range = self.range,
-                    "provider limit hit, shrinking block range"
-                );
-                return Ok(Step::Advanced);
-            }
-            Err(e) => return Err(e.into()),
+        let registry = Arc::clone(&self.shared.registry);
+        let Some(logs) = self.range_logs(&registry, from, to).await? else {
+            return Ok(Step::Advanced);
         };
         let header = call(&*self.rpc, |r| r.header(BlockTag::Number(to)))
             .await?
@@ -209,8 +190,9 @@ impl Syncer {
                 "block {to} changed during the request"
             )));
         }
-        let logs = self.clean(logs, from, to)?;
-        self.verify(from, to, &logs, Some(&header)).await?;
+        let logs = self.clean(&registry, logs, from, to)?;
+        self.verify(&registry, from, to, &logs, Some(&header))
+            .await?;
         let n = logs.len();
         let events =
             self.shared
@@ -221,6 +203,95 @@ impl Syncer {
         }
         info!(from, to, logs = n, "backfilled");
         self.emit(events, to + 1);
+        Ok(Step::Advanced)
+    }
+
+    /// `eth_getLogs` over `from..=to` for `reg`'s watches. `None`: the provider rejected the
+    /// range as too large and it was shrunk; try again.
+    async fn range_logs(
+        &mut self,
+        reg: &Registry,
+        from: u64,
+        to: u64,
+    ) -> Result<Option<Vec<RawLog>>> {
+        let filter = filter_for(reg, BlockSelector::Range { from, to });
+        match call(&*self.rpc, |r| r.logs(&filter)).await {
+            Ok(logs) => Ok(Some(logs)),
+            Err(RpcError::TooManyResults(msg)) => {
+                if from == to {
+                    return Err(Error::Rpc(RpcError::TooManyResults(format!(
+                        "block {from} alone exceeds the provider limit: {msg}"
+                    ))));
+                }
+                let tried = to - from + 1;
+                self.ceiling = Some(self.ceiling.map_or(tried, |c| c.min(tried)));
+                self.successes_at_ceiling = 0;
+                self.range = (to - from).div_ceil(2).max(1);
+                debug!(
+                    range = self.range,
+                    "provider limit hit, shrinking block range"
+                );
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// One range of history for the first back-fill job, if there is one. Blocks near the
+    /// head may still be reorganised, so before writing it checks that the stored tip is
+    /// still canonical: then so are all blocks below it. A rollback shortens the job.
+    async fn backfill_added(&mut self, main_next: u64) -> Result<Step> {
+        let jobs = self.shared.store.backfill_jobs()?;
+        let Some(job) = jobs.into_iter().next() else {
+            self.shared
+                .status
+                .send_if_modified(|s| std::mem::replace(&mut s.backfilling, false));
+            return Ok(Step::Idle);
+        };
+        self.shared
+            .status
+            .send_if_modified(|s| !std::mem::replace(&mut s.backfilling, true));
+        let end = job.end.min(main_next);
+        if job.next >= end {
+            return Err(Error::Inconsistent(
+                "back-fill job beyond the cursor".into(),
+            ));
+        }
+        let (from, to) = (
+            job.next,
+            (end - 1).min(job.next.saturating_add(self.range - 1)),
+        );
+        let reg = Arc::new(Registry::new(&job.watches)?);
+        let Some(logs) = self.range_logs(&reg, from, to).await? else {
+            return Ok(Step::Advanced);
+        };
+        let logs = self.clean(&reg, logs, from, to)?;
+        self.verify(&reg, from, to, &logs, None).await?;
+        if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(main_next).await? {
+            self.handle_reorg().await?;
+            return Ok(Step::Advanced);
+        }
+        let n = logs.len();
+        let events = self
+            .shared
+            .store
+            .apply_backfill(&reg, &job, &logs, to + 1, self.view)?;
+        if to - from + 1 >= self.range {
+            self.grow_range();
+        }
+        info!(
+            from,
+            to,
+            end = job.end,
+            logs = n,
+            "back-filled added contracts"
+        );
+        if to + 1 >= job.end && self.shared.store.backfill_jobs()?.is_empty() {
+            self.shared.status.send_modify(|s| s.backfilling = false);
+        }
+        for ev in events {
+            let _ = self.shared.notify.send(Notification::New(ev));
+        }
         Ok(Step::Advanced)
     }
 
@@ -267,8 +338,9 @@ impl Syncer {
                 "logs of another block returned for block {n}"
             )));
         }
-        let logs = self.clean(logs, n, n)?;
-        self.verify(n, n, &logs, Some(&header)).await?;
+        let registry = Arc::clone(&self.shared.registry);
+        let logs = self.clean(&registry, logs, n, n)?;
+        self.verify(&registry, n, n, &logs, Some(&header)).await?;
         let events =
             self.shared
                 .store
@@ -282,6 +354,7 @@ impl Syncer {
     /// source). `header`, the RPC's header the batch is stored with, must match too.
     async fn verify(
         &self,
+        reg: &Arc<Registry>,
         from: u64,
         to: u64,
         logs: &[RawLog],
@@ -301,14 +374,11 @@ impl Syncer {
                     let lo = logs.partition_point(|l| l.block_number < b);
                     let hi = logs.partition_point(|l| l.block_number <= b);
                     let block_logs = logs[lo..hi].to_vec();
-                    let (trusted, rpc, shared) = (
-                        Arc::clone(trusted),
-                        Arc::clone(&self.rpc),
-                        Arc::clone(&self.shared),
+                    let (trusted, rpc, reg) =
+                        (Arc::clone(trusted), Arc::clone(&self.rpc), Arc::clone(reg));
+                    set.spawn(
+                        async move { verify_block(b, &block_logs, &*trusted, &*rpc, &reg).await },
                     );
-                    set.spawn(async move {
-                        verify_block(b, &block_logs, &*trusted, &*rpc, &shared.registry).await
-                    });
                 }
                 while let Some(r) = set.join_next().await {
                     let th = r.map_err(|e| Error::Inconsistent(format!("verify task: {e}")))??;
@@ -332,13 +402,19 @@ impl Syncer {
         }
         #[cfg(not(feature = "verify"))]
         {
-            let _ = (trusted, from, to, logs, header);
+            let _ = (trusted, reg, from, to, logs, header);
             Ok(())
         }
     }
 
     /// Drops logs that are outside the range or not watched; sorts and dedups by key.
-    fn clean(&self, mut logs: Vec<RawLog>, from: u64, to: u64) -> Result<Vec<RawLog>> {
+    fn clean(
+        &self,
+        reg: &Registry,
+        mut logs: Vec<RawLog>,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<RawLog>> {
         if logs.iter().any(|l| l.removed) {
             return Err(Error::Inconsistent(
                 "provider returned removed logs (reorg in progress)".into(),
@@ -353,7 +429,7 @@ impl Syncer {
                 l.block_number
             )));
         }
-        logs.retain(|l| self.shared.registry.accepts(l));
+        logs.retain(|l| reg.accepts(l));
         logs.sort_by_key(|l| (l.block_number, l.log_index));
         logs.dedup_by_key(|l| (l.block_number, l.log_index));
         Ok(logs)
@@ -417,6 +493,14 @@ impl Syncer {
     }
 }
 
+fn filter_for(reg: &Registry, blocks: BlockSelector) -> LogFilter {
+    LogFilter {
+        addresses: reg.addresses().to_vec(),
+        topic0: reg.selectors().to_vec(),
+        blocks,
+    }
+}
+
 /// Calls the RPC, retrying transient failures (network errors, rate limits) with
 /// exponential backoff, so that one flaky call does not restart a whole sync step.
 async fn call<'a, T>(
@@ -445,7 +529,7 @@ async fn verify_block(
     logs: &[RawLog],
     trusted: &dyn Rpc,
     rpc: &dyn Rpc,
-    reg: &crate::abi::Registry,
+    reg: &Registry,
 ) -> Result<BlockHeader> {
     let fail = |reason: String| Error::Verification { block: b, reason };
     let th = call(trusted, |r| r.header(BlockTag::Number(b)))

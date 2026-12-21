@@ -71,7 +71,7 @@ pub use abi::FieldValue;
 pub use builder::{Builder, ChainLite, Subscription};
 pub use error::{Error, Result, RpcError};
 pub use query::Query;
-pub use store::{CompactMode, CompactReport, Stats};
+pub use store::{Backfill, CompactMode, CompactReport, Stats};
 pub use types::{
     BlockHeader, BlockReceipt, Event, Finality, Notification, RawLog, ReceiptLog, Status,
     SyncStatus,

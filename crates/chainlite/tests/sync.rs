@@ -350,7 +350,7 @@ async fn finalized_mode_and_readonly_reopen() {
 }
 
 #[tokio::test]
-async fn reopening_with_another_config_or_chain_fails() {
+async fn reopening_without_a_watched_contract_or_on_another_chain_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.db");
     let chain = build_chain(5, 1);
@@ -361,12 +361,13 @@ async fn reopening_with_another_config_or_chain_fails() {
         .shutdown()
         .await;
 
+    // Leaving out a watched contract is refused unless `drop_unwatched` is called.
     let other = ChainLite::open(&path)
         .rpc_client(chain.clone())
         .watch(OTHER_TOKEN, [TRANSFER])
         .start()
         .await;
-    assert!(matches!(other, Err(Error::ConfigMismatch)));
+    assert!(matches!(other, Err(Error::Unwatched(_))));
 
     let wrong_chain = MockChain::new(1);
     let res = builder(&path, &wrong_chain).start().await;

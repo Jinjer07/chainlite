@@ -254,4 +254,6 @@ pub struct SyncStatus {
     pub synced: bool,
     /// Last error, cleared after the next successful step.
     pub last_error: Option<String>,
+    /// `true` while the history of contracts added to an existing file is being downloaded.
+    pub backfilling: bool,
 }
