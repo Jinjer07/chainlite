@@ -4,6 +4,17 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Changed
+- Faster `verify`: blocks are checked in a sliding window of 32 instead of waves of 8, so a
+  slow block no longer holds up the rest. On a free Alchemy plan verified sync of USDC went
+  from 235 s to 110–135 s per 100 blocks — about the plan's limit for `eth_getBlockReceipts`.
+- `HttpRpc` adapts to rate limits: each burst of `429` halves the requests in flight,
+  successes raise them again (up to `with_max_concurrency`, default 32); `Retry-After` is
+  obeyed; rate-limited calls retry after short pauses for up to
+  `with_rate_limit_patience` (default 2 minutes) instead of giving up after
+  `max_retries`.
+- `HttpRpc` asks for gzip-compressed responses (block receipts: 606 KB → 71 KB).
+
 ## [0.3.0] — 2026-12-21
 
 ### Added

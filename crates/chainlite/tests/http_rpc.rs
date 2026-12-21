@@ -15,7 +15,8 @@ use tokio::net::TcpListener;
 const TOKEN: Address = address!("0x00000000000000000000000000000000000000aa");
 
 /// Starts a one-request-per-connection HTTP server. `handler(n, request_json)` returns
-/// `(status, body)` for the `n`-th request (0-based).
+/// `(status, body)` for the `n`-th request (0-based). A `429` whose body is a number sends
+/// it as `Retry-After` (seconds).
 async fn serve<F>(handler: F) -> String
 where
     F: Fn(u64, Value) -> (u16, String) + Send + Sync + 'static,
@@ -61,8 +62,12 @@ where
                 }
                 let req: Value = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap();
                 let (status, body) = handler(counter.fetch_add(1, Ordering::SeqCst), req);
+                let retry_after = match body.parse::<u64>() {
+                    Ok(s) if status == 429 => format!("retry-after: {s}\r\n"),
+                    _ => String::new(),
+                };
                 let resp = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -126,9 +131,75 @@ async fn classifies_json_rpc_errors() {
 
 #[tokio::test]
 async fn gives_up_after_max_retries() {
-    let url = serve(|_, _| (429, String::new())).await;
+    let url = serve(|_, _| (503, String::new())).await;
     let rpc = fast(vec![url]).with_max_retries(2);
+    assert!(matches!(rpc.chain_id().await, Err(RpcError::Transport(_))));
+}
+
+#[tokio::test]
+async fn rate_limits_are_waited_out_beyond_max_retries() {
+    let url = serve(|n, req| match n {
+        0..10 => (429, String::new()),
+        _ => ok(&req, json!("0x1")),
+    })
+    .await;
+    let rpc = fast(vec![url]).with_max_retries(2);
+    assert_eq!(rpc.chain_id().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn gives_up_when_rate_limited_for_too_long() {
+    let url = serve(|_, _| (429, String::new())).await;
+    let rpc = fast(vec![url]).with_rate_limit_patience(Duration::from_millis(100));
     assert_eq!(rpc.chain_id().await, Err(RpcError::RateLimited));
+}
+
+#[tokio::test]
+async fn retry_after_is_obeyed() {
+    let url = serve(|n, req| match n {
+        0 => (429, "1".into()),
+        _ => ok(&req, json!("0x1")),
+    })
+    .await;
+    let t = std::time::Instant::now();
+    assert_eq!(fast(vec![url]).chain_id().await.unwrap(), 1);
+    assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+/// A provider allowing 5 requests at once, refilled at 50 per second; more get `429`.
+#[tokio::test]
+async fn concurrent_calls_get_through_a_rate_limit() {
+    let bucket = std::sync::Mutex::new((5.0f64, std::time::Instant::now()));
+    let limited = Arc::new(AtomicU64::new(0));
+    let l = limited.clone();
+    let url = serve(move |_, req| {
+        let mut b = bucket.lock().unwrap();
+        let now = std::time::Instant::now();
+        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * 50.0).min(5.0);
+        b.1 = now;
+        if b.0 < 1.0 {
+            l.fetch_add(1, Ordering::SeqCst);
+            return (429, String::new());
+        }
+        b.0 -= 1.0;
+        ok(&req, json!("0x1"))
+    })
+    .await;
+    let rpc = Arc::new(
+        HttpRpc::new(vec![url])
+            .unwrap()
+            .with_base_delay(Duration::from_millis(10)),
+    );
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..100 {
+        let rpc = rpc.clone();
+        set.spawn(async move { rpc.chain_id().await });
+    }
+    while let Some(r) = set.join_next().await {
+        assert_eq!(r.unwrap().unwrap(), 1);
+    }
+    // Every call got through, though the provider refused many requests on the way.
+    assert!(limited.load(Ordering::SeqCst) > 0);
 }
 
 fn hex(n: u64) -> String {

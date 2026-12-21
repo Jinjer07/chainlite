@@ -77,6 +77,10 @@ impl Rpc for Lying {
 
 #[tokio::main]
 async fn main() -> chainlite::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .init();
     let url = std::env::var("CHAINLITE_RPC").expect("set CHAINLITE_RPC");
     let trusted = std::env::var("TRUSTED_RPC").unwrap_or_else(|_| url.clone());
     let span: u64 = std::env::var("SPAN")

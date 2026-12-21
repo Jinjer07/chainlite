@@ -403,12 +403,16 @@ impl Syncer {
         };
         #[cfg(feature = "verify")]
         {
-            const PARALLEL: u64 = 8;
-            let mut start = from;
-            while start <= to {
-                let end = to.min(start + PARALLEL - 1);
-                let mut set = tokio::task::JoinSet::new();
-                for b in start..=end {
+            // Blocks in flight. A sliding window: a slow block does not hold up the others.
+            // How many requests actually go out at once is up to the clients (`HttpRpc`
+            // adapts to the provider's rate limit).
+            const PARALLEL: usize = 32;
+            let mut set = tokio::task::JoinSet::new();
+            let mut blocks = from..=to;
+            loop {
+                while set.len() < PARALLEL
+                    && let Some(b) = blocks.next()
+                {
                     let lo = logs.partition_point(|l| l.block_number < b);
                     let hi = logs.partition_point(|l| l.block_number <= b);
                     let block_logs = logs[lo..hi].to_vec();
@@ -418,22 +422,22 @@ impl Syncer {
                         async move { verify_block(b, &block_logs, &*trusted, &*rpc, &reg).await },
                     );
                 }
-                while let Some(r) = set.join_next().await {
-                    let th = r.map_err(|e| Error::Inconsistent(format!("verify task: {e}")))??;
-                    if let Some(h) = header
-                        && h.number == th.number
-                        && h.hash != th.hash
-                    {
-                        return Err(Error::Verification {
-                            block: th.number,
-                            reason: format!(
-                                "the RPC's block hash {} differs from the trusted {}",
-                                h.hash, th.hash
-                            ),
-                        });
-                    }
+                let Some(r) = set.join_next().await else {
+                    break;
+                };
+                let th = r.map_err(|e| Error::Inconsistent(format!("verify task: {e}")))??;
+                if let Some(h) = header
+                    && h.number == th.number
+                    && h.hash != th.hash
+                {
+                    return Err(Error::Verification {
+                        block: th.number,
+                        reason: format!(
+                            "the RPC's block hash {} differs from the trusted {}",
+                            h.hash, th.hash
+                        ),
+                    });
                 }
-                start = end + 1;
             }
             debug!(from, to, "verified");
             Ok(())

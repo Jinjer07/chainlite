@@ -237,9 +237,13 @@ match every header, verified events match `eth_getLogs` exactly, and a single ch
 one log is rejected. Run it yourself with `examples/verify_check.rs`.
 
 **Cost:** one header request to the trusted node per block, plus one receipts download per
-block that has watched events — for a busy contract such as USDC that is every block, which
-is slow on free provider plans (0.5–3 s per block on a free Alchemy plan in our runs). Contracts with
-sparse events are mostly checked by the bloom alone.
+block that has watched events. For a busy contract such as USDC that is every block, so the
+speed is set by how many `eth_getBlockReceipts` calls the provider allows: a free Alchemy
+plan serves about one per second after a short burst, and verified sync of USDC ran at
+0.75–0.9 blocks/s there (100 blocks in 110–135 s; 235 s before this change). Up to 32 blocks are checked at once; `HttpRpc`
+sends fewer requests at a time while the provider answers `429` and waits out short pauses
+rather than long backoffs, so the allowance stays in use. Contracts with sparse events are
+mostly checked by the bloom alone.
 
 **Not covered:** the transaction hash of an event (it is not part of the receipts trie);
 blocks before Byzantium (2017), whose receipts carry no status; `eth_getBlockReceipts` must

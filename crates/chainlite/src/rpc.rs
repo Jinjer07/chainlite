@@ -7,8 +7,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alloy_primitives::{Address, B256, Bloom, Bytes, U64};
 use serde::Deserialize;
@@ -93,6 +94,10 @@ pub trait Rpc: Send + Sync + 'static {
 }
 
 /// JSON-RPC over HTTP(S) with retries, exponential backoff and fail-over between URLs.
+///
+/// Concurrent calls adapt to the provider's rate limit: each `429 Too Many Requests` halves
+/// the number of requests allowed in flight, and successes raise it again one by one up to
+/// [`with_max_concurrency`](Self::with_max_concurrency). A `Retry-After` header is obeyed.
 #[derive(Debug)]
 pub struct HttpRpc {
     urls: Vec<String>,
@@ -101,6 +106,99 @@ pub struct HttpRpc {
     next_id: AtomicU64,
     max_retries: u32,
     base_delay: Duration,
+    rate_limit_patience: Duration,
+    window: Window,
+}
+
+/// How many requests may be in flight: halved on `429`, raised again by successes
+/// (additive increase, multiplicative decrease).
+#[derive(Debug)]
+struct Window {
+    state: Mutex<WindowState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Debug)]
+struct WindowState {
+    limit: usize,
+    max: usize,
+    in_flight: usize,
+    successes: usize,
+    last_cut: Option<Instant>,
+}
+
+/// One request in flight; released on drop.
+struct Slot<'a>(&'a Window);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.lock().in_flight -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
+impl Window {
+    fn new(max: usize) -> Self {
+        let max = max.max(1);
+        Self {
+            state: Mutex::new(WindowState {
+                limit: max.min(8),
+                max,
+                in_flight: 0,
+                successes: 0,
+                last_cut: None,
+            }),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WindowState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    async fn acquire(&self) -> Slot<'_> {
+        loop {
+            // Created before the check, so a release in between is not missed.
+            let changed = self.changed.notified();
+            {
+                let mut s = self.lock();
+                if s.in_flight < s.limit {
+                    s.in_flight += 1;
+                    return Slot(self);
+                }
+            }
+            changed.await;
+        }
+    }
+
+    fn succeeded(&self) {
+        let mut s = self.lock();
+        s.successes += 1;
+        if s.successes >= s.limit && s.limit < s.max {
+            s.limit += 1;
+            s.successes = 0;
+            drop(s);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// Halves the window, at most once per `quiet` (one burst of 429s is one signal).
+    fn rate_limited(&self, quiet: Duration) {
+        let mut s = self.lock();
+        s.successes = 0;
+        if s.last_cut.is_none_or(|t| t.elapsed() >= quiet) {
+            s.limit = (s.limit / 2).max(1);
+            s.last_cut = Some(Instant::now());
+            debug!(limit = s.limit, "rate limited: fewer requests in flight");
+        }
+    }
+
+    #[cfg(test)]
+    fn limit(&self) -> usize {
+        self.lock().limit
+    }
 }
 
 impl HttpRpc {
@@ -111,6 +209,7 @@ impl HttpRpc {
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
+            .gzip(true)
             .build()
             .map_err(|e| Error::Config(format!("cannot build HTTP client: {e}")))?;
         Ok(Self {
@@ -120,10 +219,28 @@ impl HttpRpc {
             next_id: AtomicU64::new(1),
             max_retries: 8,
             base_delay: Duration::from_millis(250),
+            rate_limit_patience: Duration::from_secs(120),
+            window: Window::new(32),
         })
     }
 
-    /// Sets how many times a transient failure is retried before giving up (default 8).
+    /// Sets how long a call keeps retrying while the provider answers
+    /// `429 Too Many Requests` (default 2 minutes).
+    pub fn with_rate_limit_patience(mut self, patience: Duration) -> Self {
+        self.rate_limit_patience = patience;
+        self
+    }
+
+    /// Sets the most requests in flight at once (default 32). Fewer are sent while the
+    /// provider answers `429 Too Many Requests`.
+    pub fn with_max_concurrency(mut self, max: usize) -> Self {
+        self.window = Window::new(max);
+        self
+    }
+
+    /// Sets how many times a transport or server failure is retried before giving up
+    /// (default 8). Rate-limited calls (`429`) are retried for
+    /// [`with_rate_limit_patience`](Self::with_rate_limit_patience) instead.
     pub fn with_max_retries(mut self, retries: u32) -> Self {
         self.max_retries = retries;
         self
@@ -143,28 +260,58 @@ impl HttpRpc {
     ) -> Result<T, RpcError> {
         let mut attempt = 0;
         let mut delay = self.base_delay;
+        let mut limited_delay = self.base_delay;
+        let mut limited_for = Duration::ZERO;
         loop {
             let idx = self.current.load(Ordering::Relaxed) % self.urls.len();
-            match self.call_once(&self.urls[idx], method, &params).await {
+            let slot = self.window.acquire().await;
+            let result = self.call_once(&self.urls[idx], method, &params).await;
+            drop(slot);
+            let (e, retry_after) = match result {
                 Ok(v) => {
+                    self.window.succeeded();
                     return serde_json::from_value(v)
                         .map_err(|e| RpcError::InvalidResponse(e.to_string()));
                 }
-                Err(e) if e.is_transient() && attempt < self.max_retries => {
-                    attempt += 1;
-                    if self.urls.len() > 1 {
-                        self.current.fetch_add(1, Ordering::Relaxed);
-                    }
-                    warn!(method, error = %e, attempt, "RPC call failed, retrying");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(Duration::from_secs(10));
+                Err(failure) => failure,
+            };
+            if matches!(e, RpcError::RateLimited) {
+                if limited_for >= self.rate_limit_patience {
+                    return Err(e);
                 }
-                Err(e) => return Err(e),
+                // Fewer requests in flight, and a short jittered pause rather than a long
+                // backoff: allowances refill continuously, and a 429 costs the provider
+                // little, so retrying soon keeps the allowance in use.
+                self.window.rate_limited(self.base_delay);
+                let jitter = 0.5 + (self.next_id.load(Ordering::Relaxed) % 101) as f64 / 100.0;
+                let wait = retry_after.unwrap_or_else(|| limited_delay.mul_f64(jitter));
+                limited_delay = limited_delay.mul_f64(1.5).min(Duration::from_secs(1));
+                limited_for += wait;
+                debug!(method, wait = ?wait, "rate limited, retrying");
+                tokio::time::sleep(wait).await;
+                continue;
             }
+            if !e.is_transient() || attempt >= self.max_retries {
+                return Err(e);
+            }
+            attempt += 1;
+            if self.urls.len() > 1 {
+                self.current.fetch_add(1, Ordering::Relaxed);
+            }
+            warn!(method, error = %e, attempt, "RPC call failed, retrying");
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
         }
     }
 
-    async fn call_once(&self, url: &str, method: &str, params: &Value) -> Result<Value, RpcError> {
+    /// One request; on failure also the server's `Retry-After`, if it sent one.
+    async fn call_once(
+        &self,
+        url: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, (RpcError, Option<Duration>)> {
+        let plain = |e: RpcError| (e, None);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         debug!(method, url = %redact(url), "RPC request");
@@ -174,34 +321,40 @@ impl HttpRpc {
             .json(&body)
             .send()
             .await
-            .map_err(|e| RpcError::Transport(e.without_url().to_string()))?;
+            .map_err(|e| plain(RpcError::Transport(e.without_url().to_string())))?;
         let status = resp.status();
         if status.as_u16() == 429 {
-            return Err(RpcError::RateLimited);
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|s| Duration::from_secs(s.min(30)));
+            return Err((RpcError::RateLimited, retry_after));
         }
         let text = resp
             .text()
             .await
-            .map_err(|e| RpcError::Transport(e.without_url().to_string()))?;
+            .map_err(|e| plain(RpcError::Transport(e.without_url().to_string())))?;
         if status.is_server_error() {
-            return Err(RpcError::Transport(format!("HTTP {status}")));
+            return Err(plain(RpcError::Transport(format!("HTTP {status}"))));
         }
         if !status.is_success() {
-            return Err(classify(i64::from(status.as_u16()), &text));
+            return Err(plain(classify(i64::from(status.as_u16()), &text)));
         }
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| RpcError::InvalidResponse(e.to_string()))?;
+        let mut v: Value = serde_json::from_str(&text)
+            .map_err(|e| plain(RpcError::InvalidResponse(e.to_string())))?;
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
             let msg = err
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            return Err(classify(code, msg));
+            return Err(plain(classify(code, msg)));
         }
-        v.get("result")
-            .cloned()
-            .ok_or_else(|| RpcError::InvalidResponse("missing `result`".into()))
+        v.get_mut("result")
+            .map(Value::take)
+            .ok_or_else(|| plain(RpcError::InvalidResponse("missing `result`".into())))
     }
 }
 
@@ -409,6 +562,44 @@ impl Rpc for HttpRpc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_halves_on_429_and_grows_back() {
+        let w = Window::new(32);
+        assert_eq!(w.limit(), 8);
+        w.rate_limited(Duration::from_secs(60));
+        assert_eq!(w.limit(), 4);
+        // The rest of the same burst of 429s does not cut it further.
+        w.rate_limited(Duration::from_secs(60));
+        assert_eq!(w.limit(), 4);
+        w.rate_limited(Duration::ZERO);
+        w.rate_limited(Duration::ZERO);
+        w.rate_limited(Duration::ZERO);
+        assert_eq!(w.limit(), 1);
+        // One step up per `limit` successes, up to the maximum.
+        for _ in 0..1000 {
+            w.succeeded();
+        }
+        assert_eq!(w.limit(), 32);
+    }
+
+    #[tokio::test]
+    async fn the_window_bounds_requests_in_flight() {
+        let w = std::sync::Arc::new(Window::new(2));
+        let a = w.acquire().await;
+        let _b = w.acquire().await;
+        let w2 = w.clone();
+        let third = tokio::spawn(async move {
+            let _c = w2.acquire().await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!third.is_finished());
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(5), third)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn classifies_provider_errors() {
