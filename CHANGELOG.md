@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-12-22
+
 ### Fixed
 - On networks with several blocks a second (Base, Arbitrum) the sync stayed about 64 blocks
   behind the head and never reported `synced`. Blocks near the head are now requested up to
