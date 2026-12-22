@@ -863,3 +863,87 @@ async fn resume_keeps_what_the_file_holds() {
     assert!(ChainLite::open_readonly(&missing).is_err());
     assert!(!missing.exists());
 }
+
+#[tokio::test]
+async fn involving_finds_every_event_of_a_wallet_once() {
+    let dir = tempfile::tempdir().unwrap();
+    // `from` is not indexed: found by reading the events.
+    const SENT: &str = "event Sent(address from, address indexed to)";
+    let chain = build_chain(100, 3);
+    let sel = alloy_primitives::keccak256("Sent(address,address)");
+    for n in 0..40 {
+        let topics = vec![sel, user(n % 3).into_word()];
+        chain.mine(vec![MockLog::new(
+            OTHER_TOKEN,
+            topics,
+            user(n % 4).into_word().to_vec(),
+        )]);
+    }
+    let db = builder(&dir.path().join("t.db"), &chain)
+        .watch(OTHER_TOKEN, [SENT])
+        .start()
+        .await
+        .unwrap();
+    wait(&db, chain.head()).await;
+
+    let all = db.all_events().all().unwrap();
+    for w in (0..8).map(user) {
+        let is = |ev: &Event, f: &str| ev.address_field(f) == Some(w);
+        let expected: Vec<Event> = all
+            .iter()
+            .filter(|ev| is(ev, "from") || is(ev, "to"))
+            .cloned()
+            .collect();
+        let q = || db.all_events().involving(w);
+        assert_eq!(q().all().unwrap(), expected);
+        assert_eq!(q().count().unwrap(), expected.len());
+        let newest: Vec<Event> = expected.iter().rev().take(7).cloned().collect();
+        assert_eq!(q().newest_first().limit(7).all().unwrap(), newest);
+        assert_eq!(q().limit(7).count().unwrap(), expected.len().min(7));
+        for name in ["Transfer", "Sent"] {
+            let n = expected.iter().filter(|e| e.name == name).count();
+            assert_eq!(db.events(name).involving(w).count().unwrap(), n);
+        }
+        // Together with other conditions.
+        let to = expected.iter().filter(|e| is(e, "to")).count();
+        assert_eq!(q().where_eq("to", w).count().unwrap(), to);
+    }
+    // The chain has transfers to oneself, which match twice.
+    let me = db.events("Transfer").where_eq("from", user(1));
+    assert!(me.where_eq("to", user(1)).count().unwrap() > 0);
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn from_time_starts_at_the_first_block_not_older() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = build_chain(300, 1);
+    let time = |block: u64| 1_700_000_000 + block * 12;
+    for (i, (t, start)) in [
+        (0, 0),
+        (time(0), 0),
+        (time(20), 20),
+        (time(20) + 1, 21),
+        (time(236), 236),
+        (time(236) + 1, 237),
+        (time(299) + 1, 300),
+        (time(300) + 1, 301),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = builder(&dir.path().join(format!("{i}.db")), &chain)
+            .from_time(t)
+            .start()
+            .await
+            .unwrap();
+        tokio::time::timeout(TIMEOUT, db.wait_synced())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = db.all_events().first().unwrap().map(|e| e.block_number);
+        assert_eq!(first, (start <= 300).then_some(start.max(1)), "{t}");
+        assert_eq!(db.stats().unwrap().next_block, 301);
+        db.shutdown().await;
+    }
+}

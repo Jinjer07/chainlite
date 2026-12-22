@@ -93,7 +93,7 @@ pub use types::{
 };
 
 #[doc(hidden)]
-pub use types::value_json;
+pub use types::{value_json, value_text};
 
 pub use alloy_dyn_abi::DynSolValue;
 /// Re-export of [`alloy_sol_types`], used by [`sol!`].

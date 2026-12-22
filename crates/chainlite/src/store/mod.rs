@@ -183,7 +183,8 @@ pub(crate) struct ChainView {
 
 /// What a query reads.
 pub(crate) struct Selection<'a> {
-    /// Events of these signatures (all different), each with the field values wanted.
+    /// Events of these signatures, each with the field values wanted. An event that several
+    /// parts select counts once.
     pub parts: Vec<(&'a EventSpec, Vec<(u8, B256)>)>,
     pub contract: Option<Address>,
     /// First and last block, inclusive.
@@ -1423,6 +1424,8 @@ impl Store {
         }
         let events = txn.open_table(EVENTS).map_err(Error::from)?;
         let mut n = 0;
+        // The last event selected. Parts that select the same event yield it in a row.
+        let mut last = None;
         while q.limit.is_none_or(|l| n < l) {
             // The next key among all signatures.
             let heads = parts.iter_mut().filter(|p| p.head.is_some());
@@ -1434,9 +1437,13 @@ impl Store {
             let Some(part) = next else { break };
             let Some(key) = part.head else { break };
             part.head = part.scan.next(q.reverse)?;
+            if last == Some(key) {
+                continue;
+            }
 
             if f.is_none() && part.rest.is_empty() && part.contract.is_none() {
                 n += 1;
+                last = Some(key);
                 continue;
             }
             let Some(v) = events.get(key).map_err(Error::from)? else {
@@ -1462,6 +1469,7 @@ impl Store {
                 }
             }
             n += 1;
+            last = Some(key);
         }
         Ok(n)
     }

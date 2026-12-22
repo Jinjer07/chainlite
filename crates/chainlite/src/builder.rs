@@ -16,7 +16,7 @@ use crate::abi::{EventSpec, Registry, WatchSpec};
 use crate::aggregate::{AggSet, Aggregate, AggregateQuery};
 use crate::error::{Error, Result, RpcError};
 use crate::query::{Query, TypedQuery};
-use crate::rpc::{HttpRpc, Rpc};
+use crate::rpc::{BlockTag, HttpRpc, Rpc};
 use crate::store::{
     BackfillJob, CompactMode, CompactReport, DEFAULT_CACHE_SIZE, Meta, Stats, Store,
 };
@@ -368,6 +368,7 @@ pub struct Builder {
     client: Option<Arc<dyn Rpc>>,
     watches: Vec<WatchSpec>,
     from_block: Option<u64>,
+    from_time: Option<u64>,
     finality: Finality,
     poll_interval: Duration,
     initial_range: u64,
@@ -398,6 +399,7 @@ impl std::fmt::Debug for Builder {
             .field("rpc_urls", &self.urls.len())
             .field("watches", &self.watches)
             .field("from_block", &self.from_block)
+            .field("from_time", &self.from_time)
             .field("finality", &self.finality)
             .field("compact_every", &self.compact_every)
             .finish_non_exhaustive()
@@ -412,6 +414,7 @@ impl Builder {
             client: None,
             watches: Vec::new(),
             from_block: None,
+            from_time: None,
             finality: Finality::Latest,
             poll_interval: Duration::from_secs(2),
             initial_range: 2_000,
@@ -589,6 +592,16 @@ impl Builder {
     /// Defaults to the current head (only new events).
     pub fn from_block(mut self, block: u64) -> Self {
         self.from_block = Some(block);
+        self.from_time = None;
+        self
+    }
+
+    /// Like [`from_block`](Self::from_block), with the first block at or after a time (Unix
+    /// seconds) instead of a number. Finding it takes up to about 50 small requests, and
+    /// for old times a node that has the headers of old blocks. For a time still to come: the block after the head.
+    pub fn from_time(mut self, time: u64) -> Self {
+        self.from_time = Some(time);
+        self.from_block = None;
         self
     }
 
@@ -840,7 +853,10 @@ impl Builder {
             }
             (Some(_), _) => 0,
             (None, Some(b)) => b,
-            (None, None) => retry(|| rpc.block_number()).await?,
+            (None, None) => match self.from_time {
+                Some(t) => block_at_time(&*rpc, t).await?,
+                None => retry(|| rpc.block_number()).await?,
+            },
         };
         // Deleting events and computing aggregates takes seconds per million events.
         let (mut watches, watch_from) = (self.watches, self.watch_from);
@@ -959,6 +975,41 @@ impl Builder {
                 task: Mutex::new(Some(task)),
             }),
         })
+    }
+}
+
+/// The first block not older than `time`, or the one after the head.
+async fn block_at_time(rpc: &dyn Rpc, time: u64) -> Result<u64> {
+    let head = retry(|| rpc.header(BlockTag::Latest)).await?;
+    let head = head.ok_or_else(|| Error::Config("the node has no blocks yet".into()))?;
+    if head.timestamp < time {
+        return Ok(head.number + 1);
+    }
+    // Nodes without an archive refuse old blocks: go back from the head in growing steps, so
+    // that no block much older than the wanted one is requested.
+    let (mut low, mut high, mut step) = (None, head.number, 64);
+    loop {
+        let mid = match low {
+            Some(low) if low >= high => return Ok(high),
+            Some(low) => low + (high - low) / 2,
+            None if high == 0 => return Ok(0),
+            None => high.saturating_sub(step),
+        };
+        let header = retry(|| rpc.header(BlockTag::Number(mid))).await;
+        let unknown = |why: String| {
+            Error::Config(format!(
+                "the node does not give block {mid}, needed to find the first block by its \
+                 time: {why}; use another node or the number of the block"
+            ))
+        };
+        let header = header.map_err(|e| unknown(e.to_string()))?;
+        let header = header.ok_or_else(|| unknown("no such block".into()))?;
+        if header.timestamp < time {
+            low = Some(mid + 1);
+        } else {
+            high = mid;
+            step *= 2;
+        }
     }
 }
 

@@ -26,6 +26,8 @@ pub struct Query<'a> {
     from: u64,
     to: u64,
     eqs: Vec<(String, B256)>,
+    /// An address that one of the fields must hold.
+    involving: Option<Address>,
     limit: Option<usize>,
     reverse: bool,
     error: Option<Error>,
@@ -41,6 +43,7 @@ impl<'a> Query<'a> {
             from: 0,
             to: u64::MAX,
             eqs: Vec::new(),
+            involving: None,
             limit: None,
             reverse: false,
             error: None,
@@ -90,6 +93,15 @@ impl<'a> Query<'a> {
                     .get_or_insert(Error::InvalidValue(format!("{field}: {e}")));
             }
         }
+        self
+    }
+
+    /// Only events with `address` in any of their `address` fields, each once: everything a
+    /// wallet took part in, e.g. the transfers from it and to it. Events without such a field
+    /// are left out; arrays and tuples are not searched. As fast as
+    /// [`where_eq`](Self::where_eq) if the address fields are `indexed`.
+    pub fn involving(mut self, address: Address) -> Self {
+        self.involving = Some(address);
         self
     }
 
@@ -180,7 +192,8 @@ impl<'a> Query<'a> {
         Ok(fields)
     }
 
-    /// The event signatures that can match, with the conditions by field position.
+    /// The event signatures that can match, with the conditions by field position. With
+    /// `involving`, a signature comes once per address field.
     #[allow(clippy::type_complexity)]
     fn parts(&self) -> Result<Vec<(&'a EventSpec, Vec<(u8, B256)>)>> {
         let reg = &self.shared.registry;
@@ -213,6 +226,22 @@ impl<'a> Query<'a> {
                 event: self.name.clone().unwrap_or_else(|| "*".into()),
                 field: self.eqs.first().map(|e| e.0.clone()).unwrap_or_default(),
             });
+        }
+        if let Some(address) = self.involving {
+            let mut each = Vec::new();
+            for (spec, conds) in parts {
+                for i in 0..=u8::MAX {
+                    if spec.field_name(i).is_none() {
+                        break;
+                    }
+                    if spec.field_type(usize::from(i)) == "address" {
+                        let mut conds = conds.clone();
+                        conds.push((i, address.into_word()));
+                        each.push((spec, conds));
+                    }
+                }
+            }
+            parts = each;
         }
         Ok(parts)
     }
@@ -309,6 +338,11 @@ impl<'a, E: TypedEvent> TypedQuery<'a, E> {
             .find(|(d, _)| d == field)
             .map_or_else(|| field.to_string(), |(_, s)| s.clone());
         self.map(|q| q.where_eq(&stored, value))
+    }
+
+    /// See [`Query::involving`].
+    pub fn involving(self, address: Address) -> Self {
+        self.map(|q| q.involving(address))
     }
 
     /// See [`Query::limit`].

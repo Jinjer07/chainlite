@@ -107,6 +107,9 @@ touch the events when the index can answer. On a file of 300,000 transfers
 | `from` + `to` | 30 ms | 0.16 ms |
 | `all()` | 277 ms | 291 ms |
 
+`involving` finds an address in any `address` field: `db.events("Transfer").involving(alice)`
+is every transfer from or to her, each once.
+
 `for_each` passes events one at a time, for results that do not fit in memory:
 
 ```rust
@@ -253,11 +256,14 @@ cargo install chainlite-cli --locked
 export CHAINLITE_RPC=https://…      # instead of --rpc: keeps a key out of the shell history
 export CHAINLITE_DB=usdc.db         # instead of --db
 
-chainlite sync --watch 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=erc20 --from-block 21000000
+chainlite sync --watch 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=erc20 --since 7d
+                                    # or --from-block 21000000; neither: only new events
 chainlite sync                      # next time: goes on with what the file watches
-chainlite stats                     # what is in the file, and how far it is synced
+chainlite stats                     # what is in the file, and how far it is synced (--json)
 
 chainlite query --event Transfer --where to=0x28C6… --limit 20 --csv
+chainlite query --wallet 0x28C6… --decimals value=6     # all it sent and received; 1500000 as 1.5
+chainlite query --event Transfer --since 24h --count    # just the number
 chainlite query --since 24h --newest                    # or 2026-12-22, 2026-12-22T15:00
 chainlite query --event Transfer --json > transfers.jsonl            # any size
 chainlite query --event Transfer --parquet transfers.parquet
@@ -274,7 +280,8 @@ the command line is the whole configuration; without it, the file's own is used,
 # balances and aggregates: kept during sync, read offline
 chainlite sync --db usdc.db --rpc $RPC --watch '…' \
   --balances Transfer --sum 'sent=Transfer.value by from' --count 'transfers=Transfer'
-chainlite balances  --db usdc.db --token 0xA0b8… --top 20 --decimals 6   # or --holder 0x…
+chainlite balances  --db usdc.db --top 20 --decimals 6         # or --holder 0x…; --csv
+                                   # --token 0xA0b8… if the file watches several contracts
 chainlite aggregate --db usdc.db sent --top 10 --csv           # no name: lists aggregates
 
 # per hour or day (UTC)

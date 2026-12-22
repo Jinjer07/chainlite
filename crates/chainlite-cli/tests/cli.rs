@@ -84,6 +84,26 @@ async fn reads_a_database() {
     let sent = run(&["aggregate", "sent", "--decimals", "10"]);
     assert!(sent.contains("count=2000 sum=0.3\n"), "{sent}");
 
+    // The only token of the file need not be named.
+    let largest = run(&["balances", "--csv", "--top", "1", "--decimals", "6"]);
+    assert_eq!(largest, format!("holder,balance\n{holder},3000\n"));
+
+    let stranger = Address::repeat_byte(3).to_string();
+    assert_eq!(run(&["query", "--wallet", &holder, "--count"]), "2000\n");
+    assert_eq!(run(&["query", "--wallet", &stranger, "--count"]), "0\n");
+    let args = ["query", "--limit", "1", "--decimals", "value=6"];
+    assert!(run(&args).ends_with(", value: 1.5 }\n"));
+    assert!(run(&[&args[..], &["--csv"]].concat()).ends_with(",1.5\n"));
+    // Apart from the amount, the text is the usual one.
+    let plain = run(&args[..3]);
+    assert_eq!(run(&args), plain.replace("1500000", "1.5"));
+
+    let stats: serde_json::Value = serde_json::from_str(&run(&["stats", "--json"])).unwrap();
+    assert_eq!(stats["events"], 2000);
+    assert_eq!(stats["behind"], 0);
+    assert_eq!(stats["first_event"]["block"], 1);
+    assert_eq!(stats["watched"][0]["contract"], token);
+
     // Selecting by time equals selecting by the times printed.
     let all = run(&["query", "--csv"]);
     assert_eq!(all.lines().count(), 2001);
@@ -147,6 +167,12 @@ async fn explains_mistakes() {
         &mut query(&["--where", "from=0x1"]),
         "`0x1` is not an address",
     );
+    fails(
+        &mut query(&["--decimals", "valeu=6"]),
+        "no field `valeu`; there is: from, to, value",
+    );
+    fails(&mut query(&["--decimals", "from=6"]), "no integer");
+    fails(&mut query(&["--decimals", "6"]), "expected FIELD=N");
     let mut c = chainlite(&["aggregate", "--db", db, "nope"]);
     fails(&mut c, "there is: balances, daily, sent");
 

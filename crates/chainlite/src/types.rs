@@ -371,6 +371,16 @@ pub struct SyncStatus {
     pub subscribed: bool,
 }
 
+/// A decoded value as in the text form of an event.
+/// For the command-line tool; not part of the stable API.
+#[doc(hidden)]
+pub fn value_text(v: &DynSolValue) -> String {
+    let mut s = String::new();
+    // Writing to a string does not fail.
+    let _ = fmt_value(&mut s, v);
+    s
+}
+
 /// A decoded value as JSON. Integers become strings: JSON readers round numbers above 2^53.
 /// For the command-line tool; not part of the stable API.
 #[doc(hidden)]

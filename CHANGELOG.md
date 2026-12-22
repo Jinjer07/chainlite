@@ -4,6 +4,20 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- `Query::involving(address)`: every event with an address in any of its `address` fields,
+  e.g. the transfers from a wallet and to it, each once. In the CLI: `query --wallet 0x…`.
+- `Builder::from_time` starts a new file at a time instead of a block number. In the CLI:
+  `sync --since 7d`.
+- CLI:
+  - `query --count` prints only the number of events.
+  - `query --decimals value=6` prints 1500000 as 1.5, also with `--csv`.
+  - `balances` needs no `--token` if the file watches one contract, and has `--csv`.
+  - `stats --json` for scripts and monitoring; `stats` tells how many blocks the file is
+    behind the head it has seen.
+  - `sync` says so when nothing has been loaded for 15 seconds, e.g. because the node refuses
+    the requests.
+
 ## [0.5.1] — 2026-12-22
 
 ### Added
