@@ -353,7 +353,9 @@ let db = ChainLite::open("usdc.db")
 1. The **header** of each block comes from the trusted node — run
    [Helios](https://github.com/a16z/helios), which checks headers against the beacon chain's
    sync committee, so trusting it means trusting Ethereum consensus, not a company. The
-   provider's block hash must match it.
+   provider's block hash must match it. On Base and Optimism use `helios opstack --network
+   base` (or `op-mainnet`), where the header is as trustworthy as the network's sequencer.
+   For other networks, run a node of your own.
 2. If the block has events of a watched contract, all its **receipts** are fetched
    (`eth_getBlockReceipts`) and their Merkle-Patricia trie root is recomputed; it must equal
    the header's `receiptsRoot`. The watched events taken from those receipts must equal what
@@ -369,7 +371,8 @@ verified; opening it without `verify` clears the mark.
 
 Checked on Ethereum mainnet (USDC, all transaction types up to EIP-7702): recomputed roots
 match every header, verified events match `eth_getLogs` exactly, and a single changed byte in
-one log is rejected. Run it yourself with `examples/verify_check.rs`.
+one log is rejected. The same holds on Base, Optimism, Arbitrum and Polygon, there with
+another provider's headers instead of Helios. Run it yourself with `examples/verify_check.rs`.
 
 **Cost:** one header request to the trusted node per block, plus one receipts download per
 block that has watched events. For a busy contract such as USDC that is every block, so the
@@ -379,7 +382,8 @@ plan serves about one per second after a short burst, and verified sync of USDC 
 are checked at once; `HttpRpc`
 sends fewer requests at a time while the provider answers `429` and waits out short pauses
 rather than long backoffs, so the allowance stays in use. Contracts with sparse events are
-mostly checked by the bloom alone.
+mostly checked by the bloom alone. Following USDC on Base takes about 20 requests a second
+(5 blocks, 4 requests each); a free public endpoint allowed fewer, and the sync fell behind.
 
 **Not covered:** the transaction hash of an event (it is not part of the receipts trie);
 blocks before Byzantium (2017), whose receipts carry no status; `eth_getBlockReceipts` must
@@ -452,7 +456,8 @@ another provider (`examples/live_check.rs`):
 | Ethereum | 0.08 | ✓ | ✓ |
 | Polygon | 0.7 | ✓ | ✓ |
 | Arbitrum One | 3.7 | ✓ | ✓ |
-| Base | 5 | ✓ | not yet |
+| Base | 5 | ✓ | ✓ |
+| Optimism | 0.5 | ✓ | ✓ |
 
 Free public endpoints are fine for a try, but some refuse `eth_getLogs`, limit it to 100
 blocks or allow only a few requests per second. Use a provider with a key for long histories.
@@ -470,8 +475,6 @@ blocks or allow only a few requests per second. Use a provider with a key for lo
 ## Limitations
 
 - Without the `verify` feature, trusts the RPC provider.
-- `verify` does not support OP Stack networks (Base, Optimism) yet: their deposit receipts
-  are encoded differently. Ethereum, Arbitrum and Polygon work.
 - One network per file.
 - Reorgs deeper than the stored history (128 recent blocks) stop the sync with
   `Error::DeepReorg`; use `Finality::Confirmations` or `Finalized` on chains where that matters.
@@ -483,8 +486,8 @@ blocks or allow only a few requests per second. Use a provider with a key for lo
 - **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
   new blocks over WebSocket (`ws` feature).
 - **v0.4** ✓ — balances, sums and counts kept during sync; lazy queries; streaming export.
-- **v0.5** — aggregates per hour or day and Parquet export (done, not released yet); `verify`
-  on OP Stack networks.
+- **v0.5** — aggregates per hour or day, Parquet export, `verify` on Base and Optimism (done,
+  not released yet).
 - Later — several networks per file.
 
 ## Development

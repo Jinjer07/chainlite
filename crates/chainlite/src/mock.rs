@@ -135,7 +135,7 @@ impl MockChain {
             bloom |= r.logs_bloom;
         }
         #[cfg(feature = "verify")]
-        let root = crate::verify::receipts_root(&receipts).expect("mock receipts are type 2");
+        let root = crate::verify::receipts_root(&receipts);
         #[cfg(not(feature = "verify"))]
         let root = B256::ZERO;
         let header = BlockHeader::new(number, hash, parent_hash, 1_700_000_000 + number * 12)
@@ -302,6 +302,7 @@ fn receipts_of(block_hash: B256, logs: &[MockLog]) -> Vec<BlockReceipt> {
                     topics: l.topics.clone(),
                     data: l.data.clone(),
                 }],
+                ..Default::default()
             }
         })
         .collect()

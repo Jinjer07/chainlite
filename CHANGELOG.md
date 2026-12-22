@@ -16,7 +16,14 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - If an aggregate needs block times and the provider does not send them, the headers of the
   blocks are requested. Times missing from an existing file are added when it opens.
 
+- `verify` works on Base and Optimism.
+
 ### Changed
+- `BlockReceipt` has two more fields, `deposit_nonce` and `deposit_receipt_version`, and a
+  `Default`. A client of your own that builds it needs `..Default::default()`; for Base and
+  Optimism it must fill them in.
+- `verify::receipts_root` returns the root itself instead of a `Result`: no transaction type
+  is refused up front any more.
 - `verify` also checks block times against the trusted headers.
 
 ### Fixed

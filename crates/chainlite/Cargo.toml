@@ -14,7 +14,7 @@ readme = "../../README.md"
 default = []
 # Verify every stored log against a trusted block header (e.g. from a local Helios node):
 # receipts are checked against `receiptsRoot`, blocks without logs against `logsBloom`.
-verify = ["dep:alloy-consensus"]
+verify = ["dep:alloy-consensus", "dep:alloy-rlp"]
 # Learn about new blocks from a WebSocket `eth_subscribe("newHeads")` instead of polling.
 ws = ["dep:tokio-tungstenite", "dep:futures-util"]
 # Export query results and aggregates to Parquet files.
@@ -42,6 +42,7 @@ tracing.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 parquet = { workspace = true, optional = true }
+alloy-rlp = { version = "0.3", optional = true }
 alloy-consensus = { version = "1.5", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]

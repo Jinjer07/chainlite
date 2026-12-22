@@ -443,6 +443,8 @@ struct JsonReceipt {
     cumulative_gas_used: U64,
     logs_bloom: Bloom,
     logs: Vec<JsonReceiptLog>,
+    deposit_nonce: Option<U64>,
+    deposit_receipt_version: Option<U64>,
 }
 
 #[derive(Deserialize)]
@@ -469,6 +471,8 @@ impl TryFrom<JsonReceipt> for BlockReceipt {
             success: status == U64::from(1),
             cumulative_gas_used: r.cumulative_gas_used.to(),
             logs_bloom: r.logs_bloom,
+            deposit_nonce: r.deposit_nonce.map(|n| n.to()),
+            deposit_receipt_version: r.deposit_receipt_version.map(|n| n.to()),
             logs: r
                 .logs
                 .into_iter()
@@ -617,6 +621,53 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Real blocks, as nodes return them.
+    #[cfg(feature = "verify")]
+    #[test]
+    fn receipts_of_real_blocks_match_their_headers() {
+        #[derive(Deserialize)]
+        struct Block {
+            header: JsonHeader,
+            receipts: Vec<JsonReceipt>,
+        }
+        macro_rules! block {
+            ($name:literal) => {
+                (
+                    $name,
+                    include_str!(concat!("../tests/fixtures/receipts_", $name, ".json")),
+                )
+            };
+        }
+        for (name, json) in [
+            block!("base_now"),
+            block!("base_before_canyon"),
+            block!("op_now"),
+            block!("op_after_canyon"),
+            block!("op_before_canyon"),
+            block!("arbitrum"),
+        ] {
+            let block: Block = serde_json::from_str(json).unwrap();
+            let mut receipts: Vec<BlockReceipt> = block
+                .receipts
+                .into_iter()
+                .map(|r| r.try_into().unwrap())
+                .collect();
+            let root = block.header.receipts_root;
+            assert_eq!(crate::verify::receipts_root(&receipts), root, "{name}");
+
+            // Every part of a deposit that is hashed matters.
+            let deposit = receipts.iter().position(|r| r.tx_type == 0x7e);
+            assert_eq!(deposit.is_some(), name != "arbitrum", "{name}");
+            if let Some(i) = deposit {
+                let canyon = receipts[i].deposit_receipt_version.is_some();
+                assert_eq!(canyon, !name.ends_with("before_canyon"), "{name}");
+                receipts[i].deposit_nonce = receipts[i].deposit_nonce.map(|n| n + 1);
+                let differs = crate::verify::receipts_root(&receipts) != root;
+                assert_eq!(differs, canyon, "{name}");
+            }
+        }
     }
 
     #[test]

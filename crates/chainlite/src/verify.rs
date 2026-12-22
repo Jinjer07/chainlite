@@ -2,7 +2,7 @@
 //!
 //! For every block the synchroniser stores, the header comes from a trusted source (a local
 //! [Helios](https://github.com/a16z/helios) node, which checks headers against the beacon
-//! chain). The logs come from the ordinary RPC and are accepted only if:
+//! chain, or on Base and Optimism against the sequencer's signature). The logs come from the ordinary RPC and are accepted only if:
 //!
 //! - the block has logs of a watched contract (or its `logsBloom` says it may have): all
 //!   receipts of the block are fetched, their trie root must equal the header's
@@ -15,54 +15,59 @@
 //! Not covered: the transaction hash of a log (it is not part of the receipts trie).
 
 use alloy_consensus::proofs::ordered_trie_root_with_encoder;
-use alloy_consensus::{Eip658Value, Receipt, RlpEncodableReceipt};
+use alloy_consensus::{Eip658Value, Receipt};
 use alloy_primitives::bytes::BufMut;
-use alloy_primitives::{B256, Bloom, Log};
+use alloy_primitives::{B256, Log};
+use alloy_rlp::{Encodable, Header};
 
 use crate::abi::Registry;
 use crate::types::{BlockHeader, BlockReceipt, RawLog};
 
-/// Transaction type of OP Stack deposits (Base, Optimism). Their receipts hash two more
-/// fields, which [`BlockReceipt`] does not carry.
+/// Transaction type of OP Stack deposits (Base, Optimism).
 const OP_DEPOSIT: u8 = 0x7e;
 /// Pre-Nitro transactions of Arbitrum One: encoded like legacy ones.
 const ARBITRUM_LEGACY: u8 = 0x78;
 
 /// Root of the receipts trie of a block, as in its header's `receiptsRoot`.
 ///
-/// Types of other networks are encoded the standard way, which is right for Arbitrum. If it
-/// is wrong for some type, the root differs and the block is rejected.
-/// Fails on OP Stack deposits, which every block of Base or Optimism has.
-pub fn receipts_root(receipts: &[BlockReceipt]) -> Result<B256, String> {
-    let receipts = receipts
-        .iter()
-        .map(|r| {
-            if r.tx_type == OP_DEPOSIT {
-                return Err(
-                    "OP Stack networks (Base, Optimism) are not supported by `verify` yet".into(),
-                );
-            }
-            let receipt = Receipt {
-                status: Eip658Value::Eip658(r.success),
-                cumulative_gas_used: r.cumulative_gas_used,
-                logs: r
-                    .logs
-                    .iter()
-                    .map(|l| Log::new_unchecked(l.address, l.topics.clone(), l.data.clone()))
-                    .collect(),
-            };
-            Ok((r.tx_type, r.logs_bloom, receipt))
-        })
-        .collect::<Result<Vec<(u8, Bloom, Receipt)>, String>>()?;
-    Ok(ordered_trie_root_with_encoder(
-        &receipts,
-        |(tx_type, bloom, receipt), buf| {
-            if !matches!(*tx_type, 0 | ARBITRUM_LEGACY) {
-                buf.put_u8(*tx_type);
-            }
-            receipt.rlp_encode_with_bloom(bloom, buf);
-        },
-    ))
+/// Types of Ethereum, Arbitrum and OP Stack networks (Base, Optimism) are known. Any other
+/// type is encoded the standard way: if that is wrong for it, the root differs and the block
+/// is rejected.
+pub fn receipts_root(receipts: &[BlockReceipt]) -> B256 {
+    ordered_trie_root_with_encoder(receipts, |r, buf| {
+        if !matches!(r.tx_type, 0 | ARBITRUM_LEGACY) {
+            buf.put_u8(r.tx_type);
+        }
+        let receipt = Receipt {
+            status: Eip658Value::Eip658(r.success),
+            cumulative_gas_used: r.cumulative_gas_used,
+            logs: r
+                .logs
+                .iter()
+                .map(|l| Log::new_unchecked(l.address, l.topics.clone(), l.data.clone()))
+                .collect(),
+        };
+        // Deposits hash two more fields, but only since the Canyon upgrade, which also
+        // introduced the version. Before it the nonce was reported and not hashed.
+        let deposit = match (r.tx_type, r.deposit_nonce, r.deposit_receipt_version) {
+            (OP_DEPOSIT, Some(nonce), Some(version)) => Some((nonce, version)),
+            _ => None,
+        };
+        let mut payload_length = receipt.rlp_encoded_fields_length_with_bloom(&r.logs_bloom);
+        if let Some((nonce, version)) = deposit {
+            payload_length += nonce.length() + version.length();
+        }
+        Header {
+            list: true,
+            payload_length,
+        }
+        .encode(buf);
+        receipt.rlp_encode_fields_with_bloom(&r.logs_bloom, buf);
+        if let Some((nonce, version)) = deposit {
+            nonce.encode(buf);
+            version.encode(buf);
+        }
+    })
 }
 
 /// Checks the RPC's watched logs of one block (`logs`, sorted by index) against the block's
@@ -73,7 +78,7 @@ pub(crate) fn check_block(
     logs: &[RawLog],
     reg: &Registry,
 ) -> Result<(), String> {
-    let root = receipts_root(receipts)?;
+    let root = receipts_root(receipts);
     if root != trusted.receipts_root {
         return Err(format!(
             "receipts root {root} does not match the trusted header's {}",

@@ -85,7 +85,9 @@ impl BlockHeader {
 
 /// A transaction receipt as returned by `eth_getBlockReceipts`, reduced to the fields that
 /// make up the receipts trie. Used by the `verify` feature.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Networks may add fields, so construct it with `..Default::default()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockReceipt {
     /// Transaction hash (not covered by the receipts root).
     pub tx_hash: B256,
@@ -99,6 +101,10 @@ pub struct BlockReceipt {
     pub logs_bloom: Bloom,
     /// Logs in order.
     pub logs: Vec<ReceiptLog>,
+    /// `depositNonce` of an OP Stack deposit (Base, Optimism; type `0x7e`).
+    pub deposit_nonce: Option<u64>,
+    /// `depositReceiptVersion` of an OP Stack deposit, since the Canyon upgrade.
+    pub deposit_receipt_version: Option<u64>,
 }
 
 /// A log inside a [`BlockReceipt`].
