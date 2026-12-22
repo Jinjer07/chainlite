@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-22
+
 ### Added
 - `Builder::resume` goes on with everything an existing file watches and aggregates.
   `ChainLite::watched` lists the contracts and events.
@@ -227,7 +229,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/Jinjer07/chainlite/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Jinjer07/chainlite/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/Jinjer07/chainlite/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/Jinjer07/chainlite/compare/v0.4.1...v0.4.2
