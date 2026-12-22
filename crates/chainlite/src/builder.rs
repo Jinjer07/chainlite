@@ -16,7 +16,9 @@ use crate::aggregate::{AggSet, Aggregate, AggregateQuery};
 use crate::error::{Error, Result, RpcError};
 use crate::query::{Query, TypedQuery};
 use crate::rpc::{HttpRpc, Rpc};
-use crate::store::{BackfillJob, CompactMode, CompactReport, Meta, Stats, Store};
+use crate::store::{
+    BackfillJob, CompactMode, CompactReport, DEFAULT_CACHE_SIZE, Meta, Stats, Store,
+};
 use crate::sync::{SyncConfig, Syncer};
 use crate::types::{Finality, Notification, SyncStatus, Typed, TypedEvent};
 
@@ -100,7 +102,7 @@ impl ChainLite {
     /// Opens an existing database for queries only, without any network access.
     /// Useful for analytics scripts and for test fixtures checked into a repository.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
-        let store = Store::open(path)?;
+        let store = Store::open(path, DEFAULT_CACHE_SIZE)?;
         let meta = store.meta()?.ok_or_else(|| {
             Error::Config("the file is not an initialised ChainLite database".into())
         })?;
@@ -300,6 +302,13 @@ impl ChainLite {
     }
 }
 
+/// Runs file work that may take long without holding up the async runtime.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::Storage(format!("opening the file failed: {e}")))?
+}
+
 async fn compact_online(shared: Arc<Shared>, mode: CompactMode) -> Result<CompactReport> {
     let gate = Arc::clone(&shared.store.gate).write_owned().await;
     tokio::task::spawn_blocking(move || {
@@ -344,6 +353,7 @@ pub struct Builder {
     compact_every: Option<(Duration, CompactMode)>,
     watch_from: HashMap<Address, u64>,
     drop_unwatched: bool,
+    cache_size: usize,
     aggregates: Vec<Aggregate>,
     #[cfg(feature = "verify")]
     trusted: Option<Trusted>,
@@ -386,6 +396,7 @@ impl Builder {
             compact_every: None,
             watch_from: HashMap::new(),
             drop_unwatched: false,
+            cache_size: DEFAULT_CACHE_SIZE,
             aggregates: Vec::new(),
             #[cfg(feature = "verify")]
             trusted: None,
@@ -521,6 +532,13 @@ impl Builder {
     /// How often to poll for new blocks once synced. Default: 2 s.
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Memory for caching pages of the file, in bytes. Default: 128 MiB. The process uses
+    /// more than this: the events being written come on top.
+    pub fn cache_size(mut self, bytes: usize) -> Self {
+        self.cache_size = bytes;
         self
     }
 
@@ -729,41 +747,54 @@ impl Builder {
                 )));
             }
         }
-        let store = Store::open(&self.path)?;
-        let resumed = store.meta()?.is_some();
-        match store.meta()? {
-            Some(meta) => {
-                if meta.chain_id != chain_id {
-                    return Err(Error::ChainMismatch {
-                        stored: meta.chain_id,
-                        rpc: chain_id,
-                    });
+        let (path, cache_size) = (self.path, self.cache_size);
+        let (store, meta) = blocking(move || {
+            let store = Store::open(&path, cache_size)?;
+            let meta = store.meta()?;
+            Ok((store, meta))
+        })
+        .await?;
+        // Where a new file starts.
+        let start = match (&meta, self.from_block) {
+            (Some(meta), _) if meta.chain_id != chain_id => {
+                return Err(Error::ChainMismatch {
+                    stored: meta.chain_id,
+                    rpc: chain_id,
+                });
+            }
+            (Some(_), _) => 0,
+            (None, Some(b)) => b,
+            (None, None) => retry(|| rpc.block_number()).await?,
+        };
+        // Deleting events and computing aggregates takes seconds per million events.
+        let (mut watches, watch_from) = (self.watches, self.watch_from);
+        let drop_unwatched = self.drop_unwatched;
+        let (store, registry, aggs) = blocking(move || {
+            match &meta {
+                Some(meta) => {
+                    Self::reconfigure(
+                        &watches,
+                        &watch_from,
+                        drop_unwatched,
+                        &store,
+                        meta,
+                        &registry,
+                    )?;
+                    info!(next_block = meta.next_block, "resuming");
                 }
-                Self::reconfigure(
-                    &self.watches,
-                    &self.watch_from,
-                    self.drop_unwatched,
-                    &store,
-                    &meta,
-                    &registry,
-                )?;
-                info!(next_block = meta.next_block, "resuming");
+                None => {
+                    watches.sort_by_key(|w| w.address);
+                    store.init(chain_id, &watches, start)?;
+                    info!(from_block = start, chain_id, "created new database");
+                }
             }
-            None => {
-                let start = match self.from_block {
-                    Some(b) => b,
-                    None => retry(|| rpc.block_number()).await?,
-                };
-                let mut watches = self.watches.clone();
-                watches.sort_by_key(|w| w.address);
-                store.init(chain_id, &watches, start)?;
-                info!(from_block = start, chain_id, "created new database");
+            let rebuilt = store.sync_aggregates(&registry, &aggs)?;
+            if meta.is_some() && !rebuilt.is_empty() {
+                info!(aggregates = ?rebuilt, "computed aggregates from stored events");
             }
-        }
-        let rebuilt = store.sync_aggregates(&registry, &aggs)?;
-        if resumed && !rebuilt.is_empty() {
-            info!(aggregates = ?rebuilt, "computed aggregates from stored events");
-        }
+            Ok((store, registry, aggs))
+        })
+        .await?;
         #[cfg(feature = "verify")]
         let verifying = trusted.is_some();
         #[cfg(not(feature = "verify"))]

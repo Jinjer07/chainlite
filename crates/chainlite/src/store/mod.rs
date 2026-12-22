@@ -36,6 +36,9 @@ use scan::{Key, Scan};
 pub(crate) const FORMAT_VERSION: u64 = 3;
 /// Files of this version are upgraded on open (3 added the `aggregates` table).
 const UPGRADABLE_FROM: u64 = 2;
+
+/// redb's own default is 1 GiB, too much for a library inside another program.
+pub(crate) const DEFAULT_CACHE_SIZE: usize = 128 << 20;
 /// How many recent block headers are always kept for reorg detection.
 pub(crate) const KEEP_BLOCKS: u64 = 128;
 
@@ -238,6 +241,14 @@ pub(crate) struct Store {
     pub gate: Arc<tokio::sync::RwLock<()>>,
 }
 
+/// Starts a write whose commit also records which pages are free. Without that, opening the
+/// file after a crash reads all of it: seconds per gigabyte.
+fn begin_write(db: &Database) -> Result<redb::WriteTransaction> {
+    let mut txn = db.begin_write()?;
+    txn.set_quick_repair(true);
+    Ok(txn)
+}
+
 fn u64_bytes(v: u64) -> [u8; 8] {
     v.to_be_bytes()
 }
@@ -249,10 +260,13 @@ fn bytes_u64(b: &[u8]) -> Result<u64> {
 }
 
 impl Store {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    /// `cache_size`: memory redb may use for pages of the file.
+    pub fn open(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::create(&path)?;
-        let txn = db.begin_write()?;
+        let db = Database::builder()
+            .set_cache_size(cache_size)
+            .create(&path)?;
+        let txn = begin_write(&db)?;
         {
             txn.open_table(META)?;
             txn.open_table(BLOCKS)?;
@@ -396,7 +410,7 @@ impl Store {
     pub fn init(&self, chain_id: u64, watches: &[WatchSpec], next_block: u64) -> Result<()> {
         let watch = serde_json::to_vec(watches).map_err(|e| Error::Storage(e.to_string()))?;
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut t = txn.open_table(META)?;
             t.insert(meta_key::VERSION, u64_bytes(FORMAT_VERSION).as_slice())?;
@@ -444,7 +458,7 @@ impl Store {
 
     pub fn set_chain_view(&self, view: ChainView) -> Result<()> {
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut t = txn.open_table(META)?;
             write_view(&mut t, view)?;
@@ -518,7 +532,7 @@ impl Store {
         };
         if new != current {
             let db = self.db();
-            let txn = db.begin_write()?;
+            let txn = begin_write(&db)?;
             {
                 let mut meta = txn.open_table(META)?;
                 match new {
@@ -554,7 +568,7 @@ impl Store {
         let mut min_topics: BTreeMap<B256, usize> = BTreeMap::new();
         let mut deltas = Deltas::new();
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut events = txn.open_table(EVENTS)?;
             let mut idx_event = txn.open_table(IDX_EVENT)?;
@@ -633,7 +647,7 @@ impl Store {
         let mut removed = Vec::new();
         let mut deltas = Deltas::new();
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut events = txn.open_table(EVENTS)?;
             let mut idx_event = txn.open_table(IDX_EVENT)?;
@@ -711,7 +725,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut table = txn.open_table(AGG)?;
             for a in stale.iter().chain(&fresh) {
@@ -736,7 +750,7 @@ impl Store {
                         continue;
                     };
                     only.add(&mut deltas, Address::from(stored.address), &sel, &fields, 1);
-                    if deltas.len() > 100_000 {
+                    if deltas.len() > 300_000 {
                         put_deltas(&mut table, std::mem::take(&mut deltas))?;
                     }
                 }
@@ -914,7 +928,7 @@ impl Store {
         let watch = serde_json::to_vec(watches).map_err(|e| Error::Storage(e.to_string()))?;
         let mut deleted = 0;
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut events = txn.open_table(EVENTS)?;
             let mut idx_event = txn.open_table(IDX_EVENT)?;
@@ -981,7 +995,7 @@ impl Store {
         let mut deltas = Deltas::new();
         let out;
         let db = self.db();
-        let txn = db.begin_write()?;
+        let txn = begin_write(&db)?;
         {
             let mut events = txn.open_table(EVENTS)?;
             let mut idx_event = txn.open_table(IDX_EVENT)?;
@@ -1181,6 +1195,7 @@ fn write_logs(
     deltas: &mut Deltas,
 ) -> Result<Vec<Event>> {
     let mut out = Vec::with_capacity(logs.len());
+    let mut field_keys = Vec::with_capacity(logs.len() * 2);
     for log in logs {
         let Some(sel) = log.topics.first().copied() else {
             continue;
@@ -1204,7 +1219,7 @@ fn write_logs(
         }
         idx_event.insert(keys::event_key(&sel, b, i).as_slice(), ())?;
         for (fi, w) in spec.index_words(&log.topics) {
-            idx_field.insert(keys::field_key(&sel, fi, &w, b, i).as_slice(), ())?;
+            field_keys.push(keys::field_key(&sel, fi, &w, b, i));
         }
         let n = log.topics.len();
         min_topics
@@ -1225,6 +1240,11 @@ fn write_logs(
             topics: log.topics.clone(),
             data: log.data.clone(),
         });
+    }
+    // Field values come in random order; sorted, neighbours land on the same page.
+    field_keys.sort_unstable();
+    for k in &field_keys {
+        idx_field.insert(k.as_slice(), ())?;
     }
     Ok(out)
 }
@@ -1311,17 +1331,20 @@ mod tests {
             address: address!("0x00000000000000000000000000000000000000aa"),
             signatures: vec!["Transfer(address,address,uint256)".into()],
         }];
-        Store::open(&path).unwrap().init(1, &watches, 5).unwrap();
+        Store::open(&path, DEFAULT_CACHE_SIZE)
+            .unwrap()
+            .init(1, &watches, 5)
+            .unwrap();
 
         set_version(&path, 2, true);
-        let store = Store::open(&path).unwrap();
+        let store = Store::open(&path, DEFAULT_CACHE_SIZE).unwrap();
         let meta = store.meta().unwrap().unwrap();
         assert_eq!(meta.next_block, 5);
         assert!(store.aggregates().unwrap().is_empty());
         assert!(store.aggregate_rows("balances", None).unwrap().is_empty());
         drop(store);
         assert_eq!(
-            Store::open(&path)
+            Store::open(&path, DEFAULT_CACHE_SIZE)
                 .unwrap()
                 .meta_u64(meta_key::VERSION)
                 .unwrap(),
@@ -1329,7 +1352,7 @@ mod tests {
         );
 
         // Deleting events forgets the aggregates in the same transaction.
-        let store = Store::open(&path).unwrap();
+        let store = Store::open(&path, DEFAULT_CACHE_SIZE).unwrap();
         let reg = Registry::new(&watches).unwrap();
         let aggs = AggSet::resolve(vec![Aggregate::count("n", "Transfer")], &reg).unwrap();
         let sel = reg.selectors()[0];
@@ -1362,7 +1385,7 @@ mod tests {
 
         set_version(&path, 1, false);
         assert!(matches!(
-            Store::open(&path).unwrap().meta(),
+            Store::open(&path, DEFAULT_CACHE_SIZE).unwrap().meta(),
             Err(Error::UnsupportedFormat { found: 1, .. })
         ));
     }

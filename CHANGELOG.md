@@ -4,6 +4,21 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- `Builder::cache_size`.
+- A test that kills the syncing process at random moments and checks events, indexes and
+  aggregates (`tests/crash.rs`); `examples/big_file.rs` times files of millions of events.
+
+### Changed
+- Opening a file after a crash no longer reads all of it: 6 GB took 225 s, now 0.04 s. In
+  exchange back-fill commits cost up to about 10% more. The first open after a crash of an
+  older version is still slow.
+- The page cache is 128 MiB instead of 1 GiB; peak memory of a sync of a million events
+  fell from 980 to 470 MiB.
+- Back-fill inserts index entries in key order: a million events took 18 s instead of 24 s.
+- `Builder::start` no longer blocks the async runtime while it deletes unwatched events or
+  computes aggregates.
+
 ## [0.4.0] — 2026-12-21
 
 ### Added

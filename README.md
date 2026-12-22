@@ -361,6 +361,24 @@ until it is compacted:
 On 1,000 mainnet blocks of USDC transfers (~175k events) online compaction took the disk use
 from 99 MiB to 80 MiB (−19%) and held the sync for 0.86 s.
 
+### Large files
+
+Measured with generated transfers (`examples/big_file.rs`, no network) on a laptop with 8 GB
+of memory:
+
+| | 1 million events | 10 million events |
+|---|---:|---:|
+| file (`ls -l`, not compacted) | 1.0 GB | 6.0 GB |
+| write speed at the end | 26,000 events/s | 2,300 events/s |
+| open after a crash | 0.02 s | 0.04 s |
+| newest 10 events | 0.02 ms | 0.02 ms |
+| computing balances for an existing file | 11 s | 82 s |
+
+Writing slows down as the file grows, because addresses land on random pages of the index.
+Near the head this does not matter; expect the first sync of tens of millions of events to
+take hours. The page cache is 128 MiB, `.cache_size(bytes)` changes it.
+A full `count()` of 10 million events takes about 20 s when the file is not in memory.
+
 ## Comparison
 
 |            | embeds via Cargo | no external DB | verifies data |
