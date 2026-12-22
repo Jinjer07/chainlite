@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-22
+
 ### Fixed
 - On a fast network (Base) with a provider that limits requests, the sync could stay about 70
   blocks behind the head forever, and `sync --once` never ended. Near the head the logs of up
@@ -255,7 +257,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/Jinjer07/chainlite/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Jinjer07/chainlite/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Jinjer07/chainlite/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Jinjer07/chainlite/compare/v0.4.3...v0.5.0
