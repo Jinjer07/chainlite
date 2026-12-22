@@ -4,6 +4,20 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Fixed
+- On networks with several blocks a second (Base, Arbitrum) the sync stayed about 64 blocks
+  behind the head and never reported `synced`. Blocks near the head are now requested up to
+  16 at a time.
+- Nodes that refuse `eth_getLogs` by block hash (public Polygon nodes, for example) could not
+  be followed. Logs are then requested by block number, and their block hash is checked.
+- `finalized` no longer goes backwards when a load-balanced endpoint answers from a node that
+  lags behind.
+- JSON-RPC errors sent with an HTTP error status are read as such.
+
+### Added
+- `verify` works on Arbitrum. On OP Stack networks (Base, Optimism) it is not supported yet,
+  and the error says so.
+
 ## [0.4.2] — 2026-12-22
 
 ### Changed

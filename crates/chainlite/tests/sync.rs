@@ -1,12 +1,15 @@
 //! Release-blocking tests from the design doc, run against the in-memory `MockChain`.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use chainlite::mock::{MockChain, MockLog};
-use chainlite::rpc::{BlockSelector, LogFilter};
+use chainlite::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
 use chainlite::{
-    Address, ChainLite, CompactMode, Error, Event, Finality, Notification, Status, U256, address,
+    Address, BlockHeader, ChainLite, CompactMode, Error, Event, Finality, Notification, RawLog,
+    RpcError, Status, U256, address,
 };
 
 const TRANSFER: &str = "event Transfer(address indexed from, address indexed to, uint256 value)";
@@ -682,4 +685,137 @@ async fn online_compaction_while_syncing() {
     // shutdown waits for a running compaction, so the file is free right after.
     db.shutdown().await;
     ChainLite::compact(&path, CompactMode::Full).unwrap();
+}
+
+/// A node that refuses `eth_getLogs` by block hash (as some public ones do) and, asked by
+/// number, has no logs yet for blocks above `processed`.
+struct ByNumberOnly {
+    chain: MockChain,
+    by_hash: Arc<AtomicU64>,
+    processed: Arc<AtomicU64>,
+}
+
+impl Rpc for ByNumberOnly {
+    fn chain_id(&self) -> BoxFuture<'_, Result<u64, RpcError>> {
+        self.chain.chain_id()
+    }
+    fn block_number(&self) -> BoxFuture<'_, Result<u64, RpcError>> {
+        self.chain.block_number()
+    }
+    fn header(&self, tag: BlockTag) -> BoxFuture<'_, Result<Option<BlockHeader>, RpcError>> {
+        Box::pin(async move {
+            // Fresh blocks, as on a live network.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            Ok(self.chain.header(tag).await?.map(|h| {
+                BlockHeader::new(h.number, h.hash, h.parent_hash, now)
+                    .with_receipts(h.receipts_root, h.logs_bloom)
+            }))
+        })
+    }
+    fn logs<'a>(&'a self, f: &'a LogFilter) -> BoxFuture<'a, Result<Vec<RawLog>, RpcError>> {
+        Box::pin(async move {
+            if let BlockSelector::Hash(_) = f.blocks {
+                self.by_hash.fetch_add(1, Ordering::Relaxed);
+                return Err(RpcError::Server {
+                    code: -32602,
+                    message: "archive requests require a token".into(),
+                });
+            }
+            let mut logs = self.chain.logs(f).await?;
+            logs.retain(|l| l.block_number <= self.processed.load(Ordering::Relaxed));
+            Ok(logs)
+        })
+    }
+}
+
+#[tokio::test]
+async fn follows_a_node_that_refuses_logs_by_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let chain = build_chain(10, 2);
+    let by_hash = Arc::new(AtomicU64::new(0));
+    let processed = Arc::new(AtomicU64::new(u64::MAX));
+    let db = builder(&path, &chain)
+        .rpc_client(ByNumberOnly {
+            chain: chain.clone(),
+            by_hash: Arc::clone(&by_hash),
+            processed: Arc::clone(&processed),
+        })
+        .start()
+        .await
+        .unwrap();
+    wait(&db, 10).await;
+    let transfer = |n: u64| MockLog::erc20_transfer(TOKEN, user(1), user(2), U256::from(n));
+    for n in 11..=30 {
+        chain.mine(vec![transfer(n)]);
+        wait(&db, n).await;
+    }
+    // It stopped trying by hash.
+    let tried = by_hash.load(Ordering::Relaxed);
+    assert!(tried > 0);
+    chain.mine(vec![transfer(31)]);
+    wait(&db, 31).await;
+    assert_eq!(by_hash.load(Ordering::Relaxed), tried);
+
+    // Reorganisations are still noticed.
+    chain.reorg(3);
+    for n in 70..75 {
+        chain.mine(vec![transfer(n)]); // one block further than before
+    }
+    wait(&db, chain.head()).await;
+    let stored = db.events("Transfer").all().unwrap();
+    assert_eq!(keys(&stored), direct_keys(&chain));
+
+    // The node announces a block before it has its logs: wait instead of storing none.
+    processed.store(chain.head(), Ordering::Relaxed);
+    let new = chain.mine(vec![transfer(99)]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(db.status().next_block, new);
+    processed.store(u64::MAX, Ordering::Relaxed);
+    wait(&db, new).await;
+    let stored = db.events("Transfer").all().unwrap();
+    assert_eq!(keys(&stored), direct_keys(&chain));
+    db.shutdown().await;
+}
+
+#[tokio::test]
+async fn reaches_the_head_of_a_fast_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = build_chain(200, 1);
+    // Several requests per step: more blocks appear during a step than one block takes.
+    chain.set_latency(Duration::from_millis(20));
+    let miner = tokio::spawn({
+        let chain = chain.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                chain.mine(vec![MockLog::erc20_transfer(
+                    TOKEN,
+                    user(1),
+                    user(2),
+                    U256::from(1),
+                )]);
+            }
+        }
+    });
+    let db = builder(&dir.path().join("t.db"), &chain)
+        .reorg_window(64)
+        .start()
+        .await
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while !db.status().synced {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the sync never catches up");
+    miner.abort();
+    wait(&db, chain.head()).await;
+    let stored = db.events("Transfer").all().unwrap();
+    assert_eq!(keys(&stored), direct_keys(&chain));
+    db.shutdown().await;
 }

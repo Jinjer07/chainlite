@@ -384,6 +384,21 @@ down: for a long history, add them once the file is synced.
 Peak memory was about 600 MB. The page cache is 128 MiB of it, `.cache_size(bytes)` changes
 it. A full `count()` of 10 million events takes 10 to 20 s when the file is not in memory.
 
+### Networks
+
+Checked against live nodes with USDC transfers, comparing the stored events with those of
+another provider (`examples/live_check.rs`):
+
+| Network | Blocks per second | Follows the head | `verify` |
+|---|---|---|---|
+| Ethereum | 0.08 | ✓ | ✓ |
+| Polygon | 0.7 | ✓ | ✓ |
+| Arbitrum One | 3.7 | ✓ | ✓ |
+| Base | 5 | ✓ | not yet |
+
+Free public endpoints are fine for a try, but some refuse `eth_getLogs`, limit it to 100
+blocks or allow only a few requests per second. Use a provider with a key for long histories.
+
 ## Comparison
 
 |            | embeds via Cargo | no external DB | verifies data |
@@ -397,6 +412,8 @@ it. A full `count()` of 10 million events takes 10 to 20 s when the file is not 
 ## Limitations
 
 - Without the `verify` feature, trusts the RPC provider.
+- `verify` does not support OP Stack networks (Base, Optimism) yet: their deposit receipts
+  are encoded differently. Ethereum, Arbitrum and Polygon work.
 - One network per file.
 - Reorgs deeper than the stored history (128 recent blocks) stop the sync with
   `Error::DeepReorg`; use `Finality::Confirmations` or `Finalized` on chains where that matters.

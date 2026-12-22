@@ -1,9 +1,12 @@
-//! Live check against a real node: sync USDC transfers, restart mid-way, compare with a
+//! Live check against a real node: sync token transfers, restart mid-way, compare with a
 //! direct `eth_getLogs`, then follow the head for a while.
 //!
 //! ```sh
 //! CHAINLITE_RPC=... cargo run --release --example live_check
 //! ```
+//!
+//! Other networks: `TOKEN` is the ERC-20 contract to follow (default: USDC on Ethereum).
+//! `DIRECT_RPC` is the node to compare with (default: the same one), `DB` the file to use.
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -19,7 +22,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "chainlite=info".into()))
         .init();
     let url = std::env::var("CHAINLITE_RPC")?;
-    let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    let token = match std::env::var("TOKEN") {
+        Ok(t) => t.parse()?,
+        Err(_) => address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+    };
+    let direct_rpc = std::env::var("DIRECT_RPC").unwrap_or_else(|_| url.clone());
     let span: u64 = std::env::var("SPAN")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -38,12 +45,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.chain_id().await?
     );
 
-    let path = std::env::temp_dir().join("chainlite-live-check.db");
+    let path = std::env::var_os("DB").map_or_else(
+        || std::env::temp_dir().join("chainlite-live-check.db"),
+        std::path::PathBuf::from,
+    );
     let _ = std::fs::remove_file(&path);
     let open = || {
         ChainLite::open(&path)
             .rpc(url.clone())
-            .watch(usdc, [SIG])
+            .watch(token, [SIG])
             .from_block(from)
             .poll_interval(Duration::from_secs(3))
     };
@@ -69,22 +79,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let stored = db.events("Transfer").blocks(from..=to).all()?;
     println!("query of {} events took {:.1?}", stored.len(), t.elapsed());
-    let stored_keys: Vec<(u64, u64)> = stored.iter().map(|e| e.key()).collect();
+    let stored_keys: Vec<_> = stored.iter().map(|e| (e.key(), e.tx_hash)).collect();
     let unique: BTreeSet<_> = stored_keys.iter().copied().collect();
     println!("duplicates: {}", stored_keys.len() - unique.len());
 
+    let rpc = HttpRpc::new(vec![direct_rpc])?;
     // Direct eth_getLogs in small chunks for comparison.
     let mut direct = BTreeSet::new();
     let mut b = from;
     while b <= to {
         let e = (b + 9).min(to);
         let filter = LogFilter {
-            addresses: vec![usdc],
+            addresses: vec![token],
             topic0: vec![keccak256("Transfer(address,address,uint256)")],
             blocks: BlockSelector::Range { from: b, to: e },
         };
         for l in rpc.logs(&filter).await? {
-            direct.insert((l.block_number, l.log_index));
+            direct.insert(((l.block_number, l.log_index), l.tx_hash));
         }
         b = e + 1;
     }
@@ -116,6 +127,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sub = db.subscribe("Transfer");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(follow_secs);
     let (mut new, mut reverted, mut shown) = (0u64, 0u64, 0);
+    let mut sample = tokio::time::interval(Duration::from_millis(500));
+    let mut lags = Vec::new();
     loop {
         tokio::select! {
             n = sub.next() => match n {
@@ -129,11 +142,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(Notification::Reverted(ev)) => { reverted += 1; println!("  reverted: {ev}"); }
                 None => break,
             },
+            _ = sample.tick() => {
+                let st = db.status();
+                lags.push((st.head + 1).saturating_sub(st.next_block));
+            }
             _ = tokio::time::sleep_until(deadline) => break,
         }
     }
     let st = db.status();
     println!("phase 3: new {new}, reverted {reverted}; status {st:?}");
+    // The first half is catching up; the second shows whether the sync keeps pace.
+    let mut settled = lags.split_off(lags.len() / 2);
+    settled.sort_unstable();
+    println!(
+        "phase 3: blocks behind the head: median {}, worst {}",
+        settled[settled.len() / 2],
+        settled[settled.len() - 1]
+    );
 
     // Phase 4: compact while the sync keeps following the head.
     let before_next = db.status().next_block;
@@ -146,7 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         t.elapsed()
     );
     let after = db.events("Transfer").blocks(from..=to).all()?;
-    let after: BTreeSet<_> = after.iter().map(|e| e.key()).collect();
+    let after: BTreeSet<_> = after.iter().map(|e| (e.key(), e.tx_hash)).collect();
     println!(
         "phase 4: range after compaction identical: {}",
         after == unique

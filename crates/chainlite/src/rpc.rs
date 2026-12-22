@@ -340,6 +340,19 @@ impl HttpRpc {
             return Err(plain(RpcError::Transport(format!("HTTP {status}"))));
         }
         if !status.is_success() {
+            // Usually a JSON-RPC error all the same.
+            if let Some(err) = serde_json::from_str::<Value>(&text)
+                .ok()
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                && let Some(msg) = err.get("message").and_then(Value::as_str)
+            {
+                let code = err.get("code").and_then(Value::as_i64);
+                return Err(plain(classify(
+                    code.unwrap_or_else(|| status.as_u16().into()),
+                    msg,
+                )));
+            }
             return Err(plain(classify(i64::from(status.as_u16()), &text)));
         }
         let mut v: Value = serde_json::from_str(&text)
@@ -447,7 +460,12 @@ impl TryFrom<JsonReceipt> for BlockReceipt {
         })?;
         Ok(BlockReceipt {
             tx_hash: r.transaction_hash,
-            tx_type: r.tx_type.map_or(0, |t| t.to::<u8>()),
+            tx_type: match r.tx_type {
+                None => 0,
+                Some(t) => u8::try_from(t.to::<u64>()).map_err(|_| {
+                    RpcError::InvalidResponse(format!("transaction type {t} out of range"))
+                })?,
+            },
             success: status == U64::from(1),
             cumulative_gas_used: r.cumulative_gas_used.to(),
             logs_bloom: r.logs_bloom,

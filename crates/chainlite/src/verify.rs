@@ -14,52 +14,55 @@
 //!
 //! Not covered: the transaction hash of a log (it is not part of the receipts trie).
 
-use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
-use alloy_primitives::{B256, BloomInput, Log};
+use alloy_consensus::proofs::ordered_trie_root_with_encoder;
+use alloy_consensus::{Eip658Value, Receipt, RlpEncodableReceipt};
+use alloy_primitives::bytes::BufMut;
+use alloy_primitives::{B256, Bloom, Log};
 
 use crate::abi::Registry;
 use crate::types::{BlockHeader, BlockReceipt, RawLog};
 
+/// Transaction type of OP Stack deposits (Base, Optimism). Their receipts hash two more
+/// fields, which [`BlockReceipt`] does not carry.
+const OP_DEPOSIT: u8 = 0x7e;
+/// Pre-Nitro transactions of Arbitrum One: encoded like legacy ones.
+const ARBITRUM_LEGACY: u8 = 0x78;
+
 /// Root of the receipts trie of a block, as in its header's `receiptsRoot`.
 ///
-/// Fails on a receipt type this build does not know.
+/// Types of other networks are encoded the standard way, which is right for Arbitrum. If it
+/// is wrong for some type, the root differs and the block is rejected.
+/// Fails on OP Stack deposits, which every block of Base or Optimism has.
 pub fn receipts_root(receipts: &[BlockReceipt]) -> Result<B256, String> {
-    let envelopes = receipts
+    let receipts = receipts
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let rwb = ReceiptWithBloom {
-                receipt: Receipt {
-                    status: Eip658Value::Eip658(r.success),
-                    cumulative_gas_used: r.cumulative_gas_used,
-                    logs: r
-                        .logs
-                        .iter()
-                        .map(|l| Log::new_unchecked(l.address, l.topics.clone(), l.data.clone()))
-                        .collect(),
-                },
-                logs_bloom: r.logs_bloom,
+        .map(|r| {
+            if r.tx_type == OP_DEPOSIT {
+                return Err(
+                    "OP Stack networks (Base, Optimism) are not supported by `verify` yet".into(),
+                );
+            }
+            let receipt = Receipt {
+                status: Eip658Value::Eip658(r.success),
+                cumulative_gas_used: r.cumulative_gas_used,
+                logs: r
+                    .logs
+                    .iter()
+                    .map(|l| Log::new_unchecked(l.address, l.topics.clone(), l.data.clone()))
+                    .collect(),
             };
-            Ok(match r.tx_type {
-                0 => ReceiptEnvelope::Legacy(rwb),
-                1 => ReceiptEnvelope::Eip2930(rwb),
-                2 => ReceiptEnvelope::Eip1559(rwb),
-                3 => ReceiptEnvelope::Eip4844(rwb),
-                4 => ReceiptEnvelope::Eip7702(rwb),
-                t => return Err(format!("receipt {i} has unsupported transaction type {t}")),
-            })
+            Ok((r.tx_type, r.logs_bloom, receipt))
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(alloy_consensus::proofs::calculate_receipt_root(&envelopes))
-}
-
-/// `false` only if the header's bloom proves the block has no log of a watched pair.
-pub(crate) fn may_contain_watched(header: &BlockHeader, reg: &Registry) -> bool {
-    let bloom = &header.logs_bloom;
-    reg.pairs().any(|(address, selector)| {
-        bloom.contains_input(BloomInput::Raw(address.as_slice()))
-            && bloom.contains_input(BloomInput::Raw(selector.as_slice()))
-    })
+        .collect::<Result<Vec<(u8, Bloom, Receipt)>, String>>()?;
+    Ok(ordered_trie_root_with_encoder(
+        &receipts,
+        |(tx_type, bloom, receipt), buf| {
+            if !matches!(*tx_type, 0 | ARBITRUM_LEGACY) {
+                buf.put_u8(*tx_type);
+            }
+            receipt.rlp_encode_with_bloom(bloom, buf);
+        },
+    ))
 }
 
 /// Checks the RPC's watched logs of one block (`logs`, sorted by index) against the block's

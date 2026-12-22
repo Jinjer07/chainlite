@@ -1,9 +1,10 @@
 //! Background synchronisation: backfill in adaptive ranges, then follow the head block by
-//! block, detecting reorgs through the parent-hash chain.
+//! block (a few at a time), detecting reorgs through the parent-hash chain.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy_primitives::BloomInput;
 use tracing::{debug, info, warn};
 
 use crate::abi::Registry;
@@ -41,6 +42,8 @@ pub(crate) struct Syncer {
     view: ChainView,
     /// Source of trusted headers (`verify` feature); `None`: logs are taken on trust.
     trusted: Option<Arc<dyn Rpc>>,
+    /// Times in a row the node refused logs by block hash but gave them by number.
+    hash_refusals: u32,
     /// New head numbers from a WebSocket subscription (`ws` feature).
     heads: Option<tokio::sync::watch::Receiver<u64>>,
 }
@@ -57,6 +60,7 @@ impl Syncer {
             successes_at_ceiling: 0,
             view: ChainView::default(),
             trusted: None,
+            hash_refusals: 0,
             heads: None,
         }
     }
@@ -135,18 +139,23 @@ impl Syncer {
         }
     }
 
-    fn filter(&self, blocks: BlockSelector) -> LogFilter {
-        filter_for(&self.shared.registry, blocks)
-    }
-
     async fn step(&mut self) -> Result<Step> {
         let store = &self.shared.store;
         let next = store.next_block()?;
-        let head = call(&*self.rpc, |r| r.block_number()).await?;
-        let finalized = match call(&*self.rpc, |r| r.header(BlockTag::Finalized)).await {
+        let (head, finalized) = tokio::join!(
+            call(&*self.rpc, |r| r.block_number()),
+            call(&*self.rpc, |r| r.header(BlockTag::Finalized)),
+        );
+        let head = head?;
+        let finalized = match finalized {
             Ok(h) => h.map(|h| h.number),
             Err(e) if e.is_transient() => return Err(e.into()),
             Err(_) => None, // the node does not know the `finalized` tag
+        };
+        // Finality is not undone: a lower number comes from a node that lags behind.
+        let finalized = match (finalized, self.view.finalized) {
+            (Some(new), Some(known)) if known <= head => Some(new.max(known)),
+            (new, _) => new,
         };
         let target = match self.cfg.finality {
             Finality::Latest => head,
@@ -180,8 +189,13 @@ impl Syncer {
             Finality::Finalized => target,
             _ => target.saturating_sub(self.cfg.reorg_window),
         };
+        // Ranges are for real distances only. On a fast network a few more blocks become safe
+        // during every step: loading just those would keep the sync at `safe` forever.
+        let by_range = next <= safe
+            && (self.cfg.finality == Finality::Finalized
+                || safe - next >= self.cfg.reorg_window.min(FOLLOW_BATCH));
         if let Some((_, long)) = tail
-            && (long || next > safe)
+            && (long || !by_range)
         {
             return Ok(Step::IndexTail);
         }
@@ -195,12 +209,12 @@ impl Syncer {
             return self.backfill_added(next).await;
         }
 
-        if next <= safe {
+        if by_range {
             let to = safe.min(next.saturating_add(self.range - 1));
             // With more ranges to come, index the fields of all of them at once, afterwards.
             self.backfill(next, to, to < safe).await
         } else {
-            self.follow(next).await
+            self.follow(next, target).await
         }
     }
 
@@ -244,8 +258,7 @@ impl Syncer {
             )));
         }
         let logs = self.clean(&registry, logs, from, to)?;
-        self.verify(&registry, from, to, &logs, Some(&header))
-            .await?;
+        self.verify(&registry, from, to, &logs, &[header]).await?;
         let n = logs.len();
         let events = self.shared.store.apply(
             &self.shared.registry,
@@ -325,7 +338,7 @@ impl Syncer {
             return Ok(Step::Advanced);
         };
         let logs = self.clean(&reg, logs, from, to)?;
-        self.verify(&reg, from, to, &logs, None).await?;
+        self.verify(&reg, from, to, &logs, &[]).await?;
         if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(main_next).await? {
             self.handle_reorg().await?;
             return Ok(Step::Advanced);
@@ -376,57 +389,102 @@ impl Syncer {
         self.range = next;
     }
 
-    /// Head mode: one block at a time, checking `parent_hash` against the stored chain.
-    async fn follow(&mut self, n: u64) -> Result<Step> {
-        let Some(header) = call(&*self.rpc, |r| r.header(BlockTag::Number(n))).await? else {
+    /// Head mode: every block separately, checking `parent_hash` against the stored chain.
+    /// Blocks up to `target` are requested several at a time: one after another would not
+    /// keep up with networks that make several blocks a second.
+    async fn follow(&mut self, next: u64, target: u64) -> Result<Step> {
+        let numbers: Vec<u64> = (next..=target.min(next + FOLLOW_BATCH - 1)).collect();
+        let fetched = parallel(numbers, &self.rpc, |rpc, n| async move {
+            Ok(call(&*rpc, |r| r.header(BlockTag::Number(n))).await?)
+        })
+        .await?;
+        let mut headers: Vec<BlockHeader> = Vec::with_capacity(fetched.len());
+        for (n, header) in (next..).zip(fetched) {
+            let Some(header) = header else {
+                break; // the node answering does not have it yet
+            };
+            if header.number != n {
+                return Err(Error::Inconsistent(format!(
+                    "asked for block {n}, got {}",
+                    header.number
+                )));
+            }
+            if let Some(prev) = headers.last()
+                && prev.hash != header.parent_hash
+            {
+                break; // reorganised in between: the next step sees it against the stored tip
+            }
+            headers.push(header);
+        }
+        let Some(first) = headers.first() else {
             return Ok(Step::Idle);
         };
-        if header.number != n {
-            return Err(Error::Inconsistent(format!(
-                "asked for block {n}, got {}",
-                header.number
-            )));
-        }
-        if n > 0
-            && let Some(prev) = self.shared.store.block(n - 1)?
-            && prev.hash() != header.parent_hash
+        if next > 0
+            && let Some(prev) = self.shared.store.block(next - 1)?
+            && prev.hash() != first.parent_hash
         {
             self.handle_reorg().await?;
             return Ok(Step::Advanced);
         }
-        let filter = self.filter(BlockSelector::Hash(header.hash));
-        let logs = call(&*self.rpc, |r| r.logs(&filter)).await?;
-        if logs.iter().any(|l| l.block_hash != header.hash) {
-            return Err(Error::Inconsistent(format!(
-                "logs of another block returned for block {n}"
-            )));
-        }
+
         let registry = Arc::clone(&self.shared.registry);
-        let logs = self.clean(&registry, logs, n, n)?;
-        self.verify(&registry, n, n, &logs, Some(&header)).await?;
+        let by_number = self.hash_refusals >= HASH_REFUSALS;
+        let head = self.view.head;
+        let fetched = parallel(headers.clone(), &self.rpc, |rpc, header| {
+            let registry = Arc::clone(&registry);
+            async move { block_logs(&*rpc, &registry, &header, head, by_number).await }
+        })
+        .await?;
+        let mut logs = Vec::new();
+        let mut complete = 0;
+        for (header, got) in headers.iter().zip(fetched) {
+            let block = match got {
+                BlockLogs::ByHash(l) => {
+                    self.hash_refusals = 0;
+                    l
+                }
+                BlockLogs::ByNumber(l) => {
+                    if !by_number {
+                        self.hash_refusals += 1;
+                        if self.hash_refusals == HASH_REFUSALS {
+                            warn!("the RPC refuses `eth_getLogs` by block hash; asking by number");
+                        }
+                    }
+                    l
+                }
+                BlockLogs::NotReady => break,
+            };
+            logs.extend(self.clean(&registry, block, header.number, header.number)?);
+            complete += 1;
+        }
+        headers.truncate(complete);
+        let Some(to) = headers.last().map(|h| h.number) else {
+            return Ok(Step::Idle);
+        };
+        self.verify(&registry, next, to, &logs, &headers).await?;
         let events = self.shared.store.apply(
             &self.shared.registry,
             &self.shared.aggs,
             &logs,
-            &[header],
-            n + 1,
+            &headers,
+            to + 1,
             self.view,
             false,
         )?;
-        debug!(block = n, logs = events.len(), "followed");
-        self.emit(events, n + 1, true);
+        debug!(from = next, to, logs = events.len(), "followed");
+        self.emit(events, to + 1, true);
         Ok(Step::Advanced)
     }
 
     /// Checks the cleaned logs of `from..=to` against trusted headers (no-op without a trusted
-    /// source). `header`, the RPC's header the batch is stored with, must match too.
+    /// source). `headers`, the RPC's headers the batch is stored with, must match too.
     async fn verify(
         &self,
         reg: &Arc<Registry>,
         from: u64,
         to: u64,
         logs: &[RawLog],
-        header: Option<&BlockHeader>,
+        headers: &[BlockHeader],
     ) -> Result<()> {
         let Some(trusted) = &self.trusted else {
             return Ok(());
@@ -456,9 +514,9 @@ impl Syncer {
                     break;
                 };
                 let th = r.map_err(|e| Error::Inconsistent(format!("verify task: {e}")))??;
-                if let Some(h) = header
-                    && h.number == th.number
-                    && h.hash != th.hash
+                if let Some(h) = headers
+                    .iter()
+                    .find(|h| h.number == th.number && h.hash != th.hash)
                 {
                     return Err(Error::Verification {
                         block: th.number,
@@ -474,7 +532,7 @@ impl Syncer {
         }
         #[cfg(not(feature = "verify"))]
         {
-            let _ = (trusted, reg, from, to, logs, header);
+            let _ = (trusted, reg, from, to, logs, headers);
             Ok(())
         }
     }
@@ -599,6 +657,108 @@ fn filter_for(reg: &Registry, blocks: BlockSelector) -> LogFilter {
     }
 }
 
+/// Blocks requested at once near the head.
+const FOLLOW_BATCH: u64 = 16;
+
+/// After this many refusals in a row, logs are no longer asked for by block hash.
+const HASH_REFUSALS: u32 = 3;
+
+/// Logs of one block near the head.
+enum BlockLogs {
+    ByHash(Vec<RawLog>),
+    /// The node refused to look them up by hash.
+    ByNumber(Vec<RawLog>),
+    /// The node may not have processed the block yet.
+    NotReady,
+}
+
+/// Fetches the logs of the block `header`: by its hash, which rules out another block's logs,
+/// or by its number from nodes that refuse that (some public ones do), or if `by_number`.
+async fn block_logs(
+    rpc: &dyn Rpc,
+    reg: &Registry,
+    header: &BlockHeader,
+    head: u64,
+    by_number: bool,
+) -> Result<BlockLogs> {
+    let n = header.number;
+    let same_block = |logs: Vec<RawLog>| {
+        if logs.iter().any(|l| l.block_hash != header.hash) {
+            return Err(Error::Inconsistent(format!(
+                "logs of another block returned for block {n}"
+            )));
+        }
+        Ok(logs)
+    };
+    if !by_number {
+        let filter = filter_for(reg, BlockSelector::Hash(header.hash));
+        match call(rpc, |r| r.logs(&filter)).await {
+            Ok(logs) => return Ok(BlockLogs::ByHash(same_block(logs)?)),
+            // The block is gone or not there yet: its number would not tell.
+            Err(RpcError::Server { message, .. }) if !is_unknown_block(&message) => {
+                debug!(block = n, error = %message, "logs by block hash refused");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Asked by number, a node that lags behind answers "no logs" or complains about the range.
+    // Once the block is not brand new, believe it.
+    const SETTLED_SECS: u64 = 15;
+    const SETTLED_BLOCKS: u64 = 16;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |d| d.as_secs());
+    let brand_new = now.saturating_sub(header.timestamp) < SETTLED_SECS
+        && head.saturating_sub(n) < SETTLED_BLOCKS;
+    let filter = filter_for(reg, BlockSelector::Range { from: n, to: n });
+    let logs = match call(rpc, |r| r.logs(&filter)).await {
+        Ok(logs) => same_block(logs)?,
+        Err(RpcError::TooManyResults(_) | RpcError::Server { .. }) if brand_new => {
+            return Ok(BlockLogs::NotReady);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if brand_new && logs.is_empty() && may_contain_watched(header, reg) {
+        return Ok(BlockLogs::NotReady);
+    }
+    Ok(BlockLogs::ByNumber(logs))
+}
+
+fn is_unknown_block(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("unknown block") || m.contains("not found") || m.contains("unknown header")
+}
+
+/// `false` only if the header's bloom proves the block has no log of a watched pair.
+fn may_contain_watched(header: &BlockHeader, reg: &Registry) -> bool {
+    let bloom = &header.logs_bloom;
+    reg.pairs().any(|(address, selector)| {
+        bloom.contains_input(BloomInput::Raw(address.as_slice()))
+            && bloom.contains_input(BloomInput::Raw(selector.as_slice()))
+    })
+}
+
+/// Runs `f` for all `items` at once; results are in the order of `items`.
+async fn parallel<I, T, F, Fut>(items: Vec<I>, rpc: &Arc<dyn Rpc>, f: F) -> Result<Vec<T>>
+where
+    T: Send + 'static,
+    F: Fn(Arc<dyn Rpc>, I) -> Fut,
+    Fut: Future<Output = Result<T>> + Send + 'static,
+{
+    let mut set = tokio::task::JoinSet::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let task = f(Arc::clone(rpc), item);
+        set.spawn(async move { (i, task.await) });
+    }
+    let mut out = Vec::with_capacity(set.len());
+    while let Some(r) = set.join_next().await {
+        let (i, r) = r.map_err(|e| Error::Inconsistent(format!("request task: {e}")))?;
+        out.push((i, r?));
+    }
+    out.sort_by_key(|(i, _)| *i);
+    Ok(out.into_iter().map(|(_, t)| t).collect())
+}
+
 /// Calls the RPC, retrying transient failures (network errors, rate limits) with
 /// exponential backoff, so that one flaky call does not restart a whole sync step.
 async fn call<'a, T>(
@@ -645,7 +805,7 @@ async fn verify_block(
             l.log_index, l.block_hash, th.hash
         )));
     }
-    if logs.is_empty() && !crate::verify::may_contain_watched(&th, reg) {
+    if logs.is_empty() && !may_contain_watched(&th, reg) {
         return Ok(th); // the bloom proves there is nothing to miss
     }
     let receipts = call(rpc, |r| r.receipts(th.hash))

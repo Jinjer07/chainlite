@@ -5,6 +5,7 @@
 //!     cargo run --release --features verify --example verify_check
 //! ```
 //!
+//! `TOKEN` is the ERC-20 contract to check (default: USDC on Ethereum).
 //! `TRUSTED_RPC` should be a local Helios node; without it the same RPC serves the headers,
 //! which still checks every log against its block's `receiptsRoot` but trusts the header.
 //!
@@ -18,13 +19,22 @@ use std::time::{Duration, Instant};
 
 use chainlite::rpc::{BlockSelector, BlockTag, BoxFuture, HttpRpc, LogFilter, Rpc};
 use chainlite::{
-    BlockHeader, BlockReceipt, Bytes, ChainLite, RawLog, RpcError, address, primitives::keccak256,
+    Address, BlockHeader, BlockReceipt, Bytes, ChainLite, RawLog, RpcError, address,
+    primitives::keccak256,
 };
 
 /// Changes the data of the first USDC log of block `block`, in logs and receipts alike.
 struct Lying {
     inner: Arc<HttpRpc>,
     block: u64,
+}
+
+/// `TOKEN`, by default USDC on Ethereum.
+fn token() -> Address {
+    std::env::var("TOKEN").map_or(
+        address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"),
+        |t| t.parse().expect("TOKEN is not an address"),
+    )
 }
 
 fn forge(data: &mut Bytes) {
@@ -66,7 +76,7 @@ impl Rpc for Lying {
                 && let Some(l) = rs
                     .iter_mut()
                     .flat_map(|r| r.logs.iter_mut())
-                    .find(|l| l.address == address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"))
+                    .find(|l| l.address == token())
             {
                 forge(&mut l.data);
             }
@@ -87,7 +97,7 @@ async fn main() -> chainlite::Result<()> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
-    let usdc = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+    let token = token();
     let sig = "event Transfer(address indexed from, address indexed to, uint256 value)";
     let rpc = Arc::new(HttpRpc::new(vec![url.clone()])?);
     let head = rpc.block_number().await?;
@@ -95,13 +105,14 @@ async fn main() -> chainlite::Result<()> {
     println!("verifying blocks {from}..={to} ({span} blocks)");
 
     // 1. Honest RPC.
-    let path = std::env::temp_dir().join("chainlite-verify-check.db");
+    let path =
+        std::env::temp_dir().join(format!("chainlite-verify-check-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let t = Instant::now();
     let db = ChainLite::open(&path)
         .rpc(url.clone())
         .verify(trusted.clone())
-        .watch(usdc, [sig])
+        .watch(token, [sig])
         .from_block(from)
         .block_range(5, 10)
         .start()
@@ -130,7 +141,7 @@ async fn main() -> chainlite::Result<()> {
     while b <= to {
         let e = (b + 9).min(to);
         let f = LogFilter {
-            addresses: vec![usdc],
+            addresses: vec![token],
             topic0: vec![keccak256("Transfer(address,address,uint256)")],
             blocks: BlockSelector::Range { from: b, to: e },
         };
@@ -161,7 +172,7 @@ async fn main() -> chainlite::Result<()> {
     let db = ChainLite::open(&path)
         .rpc_client(lying)
         .verify(trusted)
-        .watch(usdc, [sig])
+        .watch(token, [sig])
         .from_block(from)
         .block_range(5, 10)
         .start()
