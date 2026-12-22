@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-22
+
 ### Added
 - `Builder::cache_size`.
 - A test that kills the syncing process at random moments and checks events, indexes and
@@ -143,7 +145,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Jinjer07/chainlite/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/Jinjer07/chainlite/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Jinjer07/chainlite/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Jinjer07/chainlite/compare/v0.2.0...v0.3.0
