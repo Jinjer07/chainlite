@@ -947,3 +947,113 @@ async fn from_time_starts_at_the_first_block_not_older() {
         db.shutdown().await;
     }
 }
+
+/// Several nodes behind one URL. Asked for logs by number, the one answering lags behind by
+/// `lag` blocks without saying so, or is on a fork of its own.
+struct Unreliable {
+    chain: MockChain,
+    lag: u64,
+    forked: bool,
+    by_hash: Arc<AtomicU64>,
+    by_number: Arc<AtomicU64>,
+}
+
+impl Rpc for Unreliable {
+    fn chain_id(&self) -> BoxFuture<'_, Result<u64, RpcError>> {
+        self.chain.chain_id()
+    }
+    fn block_number(&self) -> BoxFuture<'_, Result<u64, RpcError>> {
+        self.chain.block_number()
+    }
+    fn header(&self, tag: BlockTag) -> BoxFuture<'_, Result<Option<BlockHeader>, RpcError>> {
+        Box::pin(async move {
+            // Fresh blocks, as on a live network.
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            Ok(self.chain.header(tag).await?.map(|h| {
+                BlockHeader::new(h.number, h.hash, h.parent_hash, now)
+                    .with_receipts(h.receipts_root, h.logs_bloom)
+            }))
+        })
+    }
+    fn logs<'a>(&'a self, f: &'a LogFilter) -> BoxFuture<'a, Result<Vec<RawLog>, RpcError>> {
+        Box::pin(async move {
+            let mut logs = self.chain.logs(f).await?;
+            if let BlockSelector::Hash(_) = f.blocks {
+                self.by_hash.fetch_add(1, Ordering::Relaxed);
+                return Ok(logs);
+            }
+            self.by_number.fetch_add(1, Ordering::Relaxed);
+            let has = self.chain.head().saturating_sub(self.lag);
+            logs.retain(|l| l.block_number <= has);
+            if self.forked {
+                for l in &mut logs {
+                    l.block_hash = alloy_primitives::keccak256(l.block_hash);
+                }
+            }
+            Ok(logs)
+        })
+    }
+}
+
+#[tokio::test]
+async fn blocks_near_the_head_share_a_request_but_lose_nothing() {
+    // (blocks the node lags behind, on another fork, every n-th block has events)
+    for (lag, forked, every) in [
+        (0, false, 1),
+        (0, false, 5),
+        (3, false, 1),
+        (7, false, 5),
+        (100, false, 1),
+        (0, true, 1),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = MockChain::new(31337);
+        for n in 1..=60u64 {
+            let log = MockLog::erc20_transfer(TOKEN, user(1), user(2), U256::from(n));
+            chain.mine(if n % every == 0 { vec![log; 2] } else { vec![] });
+        }
+        let (by_hash, by_number) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let db = builder(&dir.path().join("t.db"), &chain)
+            .rpc_client(Unreliable {
+                chain: chain.clone(),
+                lag,
+                forked,
+                by_hash: Arc::clone(&by_hash),
+                by_number: Arc::clone(&by_number),
+            })
+            // All blocks are near the head.
+            .reorg_window(100)
+            .start()
+            .await
+            .unwrap();
+        wait(&db, 60).await;
+        let case = format!("lag {lag}, forked {forked}, every {every}");
+        let stored = db.events("Transfer").all().unwrap();
+        assert_eq!(keys(&stored), direct_keys(&chain), "{case}");
+        let requests = (
+            by_hash.load(Ordering::Relaxed),
+            by_number.load(Ordering::Relaxed),
+        );
+        if lag == 0 && !forked {
+            // 61 blocks, 16 at a time; only those after the last events are asked for again.
+            assert!(requests.0 <= 4 * (every - 1), "{case}: {requests:?}");
+            assert_eq!(requests.1, 4, "{case}");
+        } else {
+            assert!(requests.0 >= lag.clamp(1, 60), "{case}: {requests:?}");
+        }
+
+        // The same after a reorg.
+        chain.reorg(5);
+        for n in 0..8u64 {
+            let log = MockLog::erc20_transfer(TOKEN, user(3), user(4), U256::from(n));
+            chain.mine(vec![log]);
+        }
+        wait(&db, chain.head()).await;
+        let stored = db.events("Transfer").all().unwrap();
+        assert_eq!(keys(&stored), direct_keys(&chain), "{case}, after a reorg");
+        db.shutdown().await;
+    }
+}

@@ -394,8 +394,9 @@ impl Syncer {
     }
 
     /// Head mode: every block separately, checking `parent_hash` against the stored chain.
-    /// Blocks up to `target` are requested several at a time: one after another would not
-    /// keep up with networks that make several blocks a second.
+    /// Blocks up to `target` are requested several at a time, their logs with one request where
+    /// possible: one after another would not keep up with networks that make several blocks a
+    /// second.
     async fn follow(&mut self, next: u64, target: u64) -> Result<Step> {
         let numbers: Vec<u64> = (next..=target.min(next + FOLLOW_BATCH - 1)).collect();
         let fetched = parallel(numbers, &self.rpc, |rpc, n| async move {
@@ -434,15 +435,23 @@ impl Syncer {
         let registry = Arc::clone(&self.shared.registry);
         let by_number = self.hash_refusals >= HASH_REFUSALS;
         let head = self.view.head;
-        let fetched = parallel(headers.clone(), &self.rpc, |rpc, header| {
+        let at_once = logs_at_once(&*self.rpc, &registry, &headers).await?;
+        let blocks = headers.iter().copied().zip(at_once).collect();
+        let fetched = parallel(blocks, &self.rpc, |rpc, (header, known)| {
             let registry = Arc::clone(&registry);
-            async move { block_logs(&*rpc, &registry, &header, head, by_number).await }
+            async move {
+                match known {
+                    Some(logs) => Ok(BlockLogs::AtOnce(logs)),
+                    None => block_logs(&*rpc, &registry, &header, head, by_number).await,
+                }
+            }
         })
         .await?;
         let mut logs = Vec::new();
         let mut complete = 0;
         for (header, got) in headers.iter().zip(fetched) {
             let block = match got {
+                BlockLogs::AtOnce(l) => l,
                 BlockLogs::ByHash(l) => {
                     self.hash_refusals = 0;
                     l
@@ -686,11 +695,70 @@ const HASH_REFUSALS: u32 = 3;
 
 /// Logs of one block near the head.
 enum BlockLogs {
+    /// Found by [`logs_at_once`].
+    AtOnce(Vec<RawLog>),
     ByHash(Vec<RawLog>),
     /// The node refused to look them up by hash.
     ByNumber(Vec<RawLog>),
     /// The node may not have processed the block yet.
     NotReady,
+}
+
+/// The logs of consecutive blocks near the head, asked for with one request by number. `None`
+/// for a block the answer does not settle: it is to be asked for by itself.
+///
+/// A node that lags behind, as one of several behind the same URL may, leaves out the logs of
+/// the latest blocks without a word. But one that returns logs of a block, by its hash, has
+/// that block and those before it. So blocks without logs are believed up to the last one with
+/// logs, and beyond it only once they are old enough for every node to have them.
+async fn logs_at_once(
+    rpc: &dyn Rpc,
+    reg: &Registry,
+    headers: &[BlockHeader],
+) -> Result<Vec<Option<Vec<RawLog>>>> {
+    let unsettled = || vec![None; headers.len()];
+    let (Some(first), Some(last)) = (headers.first(), headers.last()) else {
+        return Ok(unsettled());
+    };
+    if headers.len() == 1 {
+        return Ok(unsettled());
+    }
+    let (from, to) = (first.number, last.number);
+    let filter = filter_for(reg, BlockSelector::Range { from, to });
+    let logs = match call(rpc, |r| r.logs(&filter)).await {
+        Ok(logs) => logs,
+        // Too many logs, or blocks this node does not have yet.
+        Err(RpcError::TooManyResults(_) | RpcError::Server { .. }) => return Ok(unsettled()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut blocks: Vec<Vec<RawLog>> = vec![Vec::new(); headers.len()];
+    for log in logs {
+        let i = log.block_number.checked_sub(from);
+        let i = i.and_then(|i| usize::try_from(i).ok());
+        match i.and_then(|i| Some((headers.get(i)?, blocks.get_mut(i)?))) {
+            Some((h, block)) if h.hash == log.block_hash && !log.removed => block.push(log),
+            // The node is on another fork.
+            _ => return Ok(unsettled()),
+        }
+    }
+    let known = blocks.iter().rposition(|b| !b.is_empty());
+    let now = unix_now();
+    let settled = |i: usize, h: &BlockHeader| {
+        known.is_some_and(|k| i <= k) || now.saturating_sub(h.timestamp) >= SETTLED_SECS
+    };
+    let blocks = headers.iter().zip(blocks).enumerate();
+    Ok(blocks
+        .map(|(i, (h, logs))| settled(i, h).then_some(logs))
+        .collect())
+}
+
+/// Age at which every node is taken to have a block.
+const SETTLED_SECS: u64 = 15;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |d| d.as_secs())
 }
 
 /// Fetches the logs of the block `header`: by its hash, which rules out another block's logs,
@@ -724,12 +792,8 @@ async fn block_logs(
     }
     // Asked by number, a node that lags behind answers "no logs" or complains about the range.
     // Once the block is not brand new, believe it.
-    const SETTLED_SECS: u64 = 15;
     const SETTLED_BLOCKS: u64 = 16;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(u64::MAX, |d| d.as_secs());
-    let brand_new = now.saturating_sub(header.timestamp) < SETTLED_SECS
+    let brand_new = unix_now().saturating_sub(header.timestamp) < SETTLED_SECS
         && head.saturating_sub(n) < SETTLED_BLOCKS;
     let filter = filter_for(reg, BlockSelector::Range { from: n, to: n });
     let logs = match call(rpc, |r| r.logs(&filter)).await {

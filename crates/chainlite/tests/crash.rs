@@ -237,7 +237,12 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
             }
             // Killed before the new file was set up.
             Err(Error::Config(_)) => unfinished += 1,
-            Err(e) => panic!("{context}: {e}"),
+            Err(e) => {
+                // For looking into it.
+                let keep = std::env::temp_dir().join(format!("chainlite-crash-{rng:x}.db"));
+                std::fs::copy(path, &keep).unwrap();
+                panic!("{context}: {e}; kept as {}", keep.display());
+            }
         }
     }
     println!("{rounds} kills: {unfinished} mid-sync, {loading} with a back-fill pending");

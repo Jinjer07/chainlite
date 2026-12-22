@@ -4,6 +4,16 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Fixed
+- On a fast network (Base) with a provider that limits requests, the sync could stay about 70
+  blocks behind the head forever, and `sync --once` never ended. Near the head the logs of up
+  to 16 blocks are now one request instead of 16. Blocks at the end of the answer without
+  events are still asked for one by one until they are 15 seconds old, as a node that lags
+  behind would leave events out; contracts with rare events therefore gain less.
+
+### Changed
+- A short README; details moved to `docs/GUIDE.md`, ready-made commands to `docs/EXAMPLES.md`.
+
 ## [0.5.2] — 2026-12-22
 
 ### Added
