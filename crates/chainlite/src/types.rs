@@ -346,7 +346,7 @@ pub struct SyncStatus {
     pub head: u64,
     /// Highest block allowed by the finality setting.
     pub target: u64,
-    /// `true` when `next_block > target`.
+    /// `true` when `next_block > target` and every stored event is fully indexed.
     pub synced: bool,
     /// Last error, cleared after the next successful step.
     pub last_error: Option<String>,

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,6 +51,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         if let Some(task) = self.task.get_mut().ok().and_then(Option::take) {
             task.abort();
+            self.shared.store.stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -285,9 +287,10 @@ impl ChainLite {
         let task = self.inner.task.lock().ok().and_then(|mut t| t.take());
         if let Some(task) = task {
             task.abort();
+            self.inner.shared.store.stop.store(true, Ordering::Relaxed);
             let _ = task.await;
         }
-        // A compaction already running on a blocking thread cannot be aborted: wait for it.
+        // Compaction or indexing on a blocking thread is not aborted with the task: wait for it.
         drop(self.inner.shared.store.gate.write().await);
     }
 

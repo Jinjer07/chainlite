@@ -11,7 +11,13 @@
 //!
 //! Every batch (events, index entries, block headers and the cursor) is written in one redb
 //! transaction, so a crash leaves the file either before or after the batch, never in between.
+//!
+//! `idx_field` is the only table written at random places, which gets slow once it outgrows the
+//! page cache. So while the sync is far behind, batches leave it alone: the events from some
+//! block on (the *tail*, see [`Tail`]) have no complete entries there, queries read them
+//! directly, and [`Store::index_tail`] adds the entries later in one sorted pass.
 
+mod bulk;
 mod keys;
 mod scan;
 
@@ -20,6 +26,7 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use alloy_primitives::{Address, B256};
 use parking_lot::{RwLock, RwLockReadGuard};
@@ -41,6 +48,11 @@ use scan::{Key, Scan};
 pub(crate) const FORMAT_VERSION: u64 = 3;
 /// Files of this version are upgraded on open (3 added the `aggregates` table).
 const UPGRADABLE_FROM: u64 = 2;
+/// The version of a file while it has a tail, so that releases that do not know about tails
+/// refuse it instead of missing events. Back to [`FORMAT_VERSION`] once the tail is indexed.
+const TAIL_VERSION: u64 = 4;
+/// Tails shorter than this many events are left until the sync catches up.
+const MIN_TAIL: u64 = 1_000_000;
 
 /// redb's own default is 1 GiB, too much for a library inside another program.
 pub(crate) const DEFAULT_CACHE_SIZE: usize = 128 << 20;
@@ -70,6 +82,17 @@ mod meta_key {
     pub const BACKFILL: &str = "backfill";
     /// JSON list of [`crate::Aggregate`] the `aggregates` table holds.
     pub const AGGREGATES: &str = "aggregates";
+    /// See [`super::Tail`].
+    pub const TAIL: &str = "index_tail";
+}
+
+/// Events from block `from` on may lack `idx_field` entries. Entries they do have are of no
+/// use: an interrupted [`Store::index_tail`] leaves some behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tail {
+    pub from: u64,
+    /// How many events were stored when the tail started.
+    pub before: u64,
 }
 
 /// History of watches added to an existing file: `next..end` still to be downloaded.
@@ -244,6 +267,8 @@ pub(crate) struct Store {
     /// Taken (shared) by the syncer around each step, and exclusively by online compaction, so
     /// that the syncer waits for compaction asynchronously instead of blocking a runtime thread.
     pub gate: Arc<tokio::sync::RwLock<()>>,
+    /// Makes a running [`Store::index_tail`] give up.
+    pub stop: AtomicBool,
 }
 
 /// Empties a file whose creation was cut short, so that it can be created again; `false` if
@@ -333,6 +358,7 @@ impl Store {
             db: RwLock::new(db),
             path,
             gate: Arc::new(tokio::sync::RwLock::new(())),
+            stop: AtomicBool::new(false),
         })
     }
 
@@ -397,7 +423,7 @@ impl Store {
                 .get(meta_key::VERSION)?
                 .ok_or_else(|| Error::Config("the file is not a ChainLite database".into()))?;
             let version = bytes_u64(version.value())?;
-            if version != FORMAT_VERSION && version != UPGRADABLE_FROM {
+            if ![FORMAT_VERSION, TAIL_VERSION, UPGRADABLE_FROM].contains(&version) {
                 return Err(Error::UnsupportedFormat {
                     found: version,
                     expected: FORMAT_VERSION,
@@ -431,7 +457,7 @@ impl Store {
             return Ok(None);
         };
         let version = bytes_u64(version.value())?;
-        if version != FORMAT_VERSION {
+        if version != FORMAT_VERSION && version != TAIL_VERSION {
             return Err(Error::UnsupportedFormat {
                 found: version,
                 expected: FORMAT_VERSION,
@@ -594,7 +620,112 @@ impl Store {
         Ok(new)
     }
 
-    /// Writes logs, headers, index entries and the new cursor atomically.
+    /// The tail, and whether it has grown enough to be worth indexing now. Each pass rewrites
+    /// most of the index, so it waits until the tail is half of what is indexed already: the
+    /// total work stays proportional to the size of the file.
+    pub fn tail(&self) -> Result<Option<(Tail, bool)>> {
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let Some(tail) = tail_in(&txn.open_table(META)?)? else {
+            return Ok(None);
+        };
+        let len = txn.open_table(EVENTS)?.len()?.saturating_sub(tail.before);
+        Ok(Some((tail, len >= MIN_TAIL.max(tail.before / 2))))
+    }
+
+    /// Adds the missing index entries of the tail. If it is interrupted (or `stop` is set) the
+    /// tail stays and the next call does it all again.
+    pub fn index_tail(&self, reg: &Registry) -> Result<()> {
+        // 16 MB of keys in memory at a time; small commits, because redb keeps the pages of
+        // an open one in memory.
+        self.index_tail_in(reg, 200_000, 100_000)
+    }
+
+    fn index_tail_in(&self, reg: &Registry, run_len: usize, commit_len: usize) -> Result<()> {
+        let stopped = || match self.stop.load(Ordering::Relaxed) {
+            true => Err(Error::Stopped),
+            false => Ok(()),
+        };
+        let dir = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let db = self.db();
+        let mut sorter = bulk::Sorter::new(dir, run_len);
+        {
+            // Closed before writing: pages an open read can see are not reused.
+            let txn = db.begin_read()?;
+            let Some(tail) = tail_in(&txn.open_table(META)?)? else {
+                return Ok(());
+            };
+            let events = txn.open_table(EVENTS)?;
+            for (n, item) in events.range((tail.from, 0)..)?.enumerate() {
+                if n % 4096 == 0 {
+                    stopped()?;
+                }
+                let (k, v) = item?;
+                let (b, i) = k.value();
+                let topics = topics_of(v.value())?;
+                let Some((sel, spec)) = topics.first().and_then(|s| Some((s, reg.spec(s)?))) else {
+                    continue;
+                };
+                for (field, word) in spec.index_words(&topics) {
+                    let key = keys::field_key(sel, field, &word, b, i);
+                    sorter.push(
+                        key.as_slice()
+                            .try_into()
+                            .map_err(|_| Error::Storage("index key of unexpected length".into()))?,
+                    )?;
+                }
+            }
+        }
+        // Several transactions, so that the file does not grow by a whole copy of the index.
+        // Until the last one queries go on treating the tail as not indexed.
+        let mut txn = None;
+        let mut written = 0;
+        let mut write = |keys: &[bulk::FieldKey]| -> Result<()> {
+            stopped()?;
+            // redb allows one write at a time: commit the last one before starting another.
+            let open = match txn.take() {
+                Some(open) => open,
+                None => begin_write(&db)?,
+            };
+            {
+                let mut t = open.open_table(IDX_FIELD)?;
+                for k in keys {
+                    t.insert(k.as_slice(), ())?;
+                }
+            }
+            written += keys.len();
+            if written >= commit_len {
+                written = 0;
+                open.commit()?;
+            } else {
+                txn = Some(open);
+            }
+            Ok(())
+        };
+        let mut chunk = Vec::with_capacity(4096);
+        sorter.finish(|k| {
+            chunk.push(*k);
+            if chunk.len() == 4096.min(commit_len) {
+                write(&chunk)?;
+                chunk.clear();
+            }
+            Ok(())
+        })?;
+        write(&chunk)?;
+        let txn = match txn {
+            Some(open) => open,
+            None => begin_write(&db)?,
+        };
+        put_tail(&mut txn.open_table(META)?, None)?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Writes logs, headers, index entries and the new cursor atomically. With `defer`, or if
+    /// there is a tail already, the logs join the tail instead of getting `idx_field` entries.
     /// Returns the decoded events that were written.
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
@@ -605,6 +736,7 @@ impl Store {
         headers: &[BlockHeader],
         next_block: u64,
         view: ChainView,
+        defer: bool,
     ) -> Result<Vec<Event>> {
         let header_ts: BTreeMap<u64, u64> =
             headers.iter().map(|h| (h.number, h.timestamp)).collect();
@@ -621,6 +753,15 @@ impl Store {
             let mut blocks = txn.open_table(BLOCKS)?;
             let mut meta = txn.open_table(META)?;
 
+            let mut tail = tail_in(&meta)?;
+            if defer && tail.is_none() {
+                let from = meta.get(meta_key::NEXT_BLOCK)?;
+                tail = Some(Tail {
+                    from: from.map_or(Ok(0), |v| bytes_u64(v.value()))?,
+                    before: events.len()?,
+                });
+                put_tail(&mut meta, tail)?;
+            }
             out = write_logs(
                 reg,
                 aggs,
@@ -629,7 +770,7 @@ impl Store {
                 view,
                 &mut events,
                 &mut idx_event,
-                &mut idx_field,
+                tail.is_none().then_some(&mut idx_field),
                 &mut event_blocks,
                 &mut min_topics,
                 &mut deltas,
@@ -741,6 +882,14 @@ impl Store {
             }
             jobs.retain(|j| j.next < j.end);
             put_jobs(&mut meta, &jobs)?;
+            if let Some(tail) = tail_in(&meta)? {
+                // Blocks written again from here on join the tail.
+                let tail = Tail {
+                    from: tail.from.min(new_next),
+                    before: tail.before.min(events.len()?),
+                };
+                put_tail(&mut meta, Some(tail))?;
+            }
             meta.insert(meta_key::NEXT_BLOCK, u64_bytes(new_next).as_slice())?;
             write_view(&mut meta, view)?;
         }
@@ -866,20 +1015,11 @@ impl Store {
         };
         let meta = txn.open_table(META)?;
         let events = txn.open_table(EVENTS)?;
-        let idx_event = txn.open_table(IDX_EVENT)?;
-        let idx_field = txn.open_table(IDX_FIELD)?;
+        let tail = tail_in(&meta)?.map(|t| t.from);
         let mut deltas = Deltas::new();
         for (sel, rule) in rules {
             let Some(spec) = reg.spec(&sel) else { continue };
-            let lo_hi = |prefix: Vec<u8>| {
-                let mut lo = prefix.clone();
-                lo.extend_from_slice(&after.to_be_bytes());
-                lo.extend_from_slice(&0u64.to_be_bytes());
-                let mut hi = prefix;
-                hi.extend_from_slice(&[0xff; 16]);
-                (lo, hi)
-            };
-            let tails: Vec<(u64, u64)> = match rule.group {
+            let field = match rule.group {
                 Some(g) => {
                     let field = u8::try_from(g).unwrap_or(u8::MAX);
                     let min_topics = meta
@@ -895,22 +1035,13 @@ impl Store {
                             spec.name
                         )));
                     }
-                    let (lo, hi) = lo_hi(keys::field_prefix(&sel, field, &key));
-                    idx_field
-                        .range(lo.as_slice()..=hi.as_slice())?
-                        .map(|item| item.map(|(k, _)| keys::tail_key(k.value())))
-                        .collect::<std::result::Result<_, _>>()?
+                    Some((field, key))
                 }
-                None if key.is_zero() => {
-                    let (lo, hi) = lo_hi(keys::event_prefix(&sel));
-                    idx_event
-                        .range(lo.as_slice()..=hi.as_slice())?
-                        .map(|item| item.map(|(k, _)| keys::tail_key(k.value())))
-                        .collect::<std::result::Result<_, _>>()?
-                }
+                None if key.is_zero() => None,
                 None => continue,
             };
-            for (b, i) in tails {
+            let mut scan = Scan::new(&txn, spec, field.as_slice(), (after, u64::MAX), tail)?;
+            while let Some((b, i)) = scan.next(false)? {
                 let Some(v) = events.get((b, i))? else {
                     continue;
                 };
@@ -1059,7 +1190,7 @@ impl Store {
                 view,
                 &mut events,
                 &mut idx_event,
-                &mut idx_field,
+                Some(&mut idx_field),
                 &mut event_blocks,
                 &mut min_topics,
                 &mut deltas,
@@ -1106,7 +1237,7 @@ impl Store {
         mut f: Option<&mut dyn FnMut(Event) -> std::result::Result<(), E>>,
     ) -> std::result::Result<usize, E> {
         struct Part<'a> {
-            scan: Scan,
+            scan: Scan<'a>,
             head: Option<Key>,
             /// Conditions to check on the decoded event.
             rest: Vec<(u8, B256)>,
@@ -1123,6 +1254,7 @@ impl Store {
             head: number(meta_key::HEAD)?.unwrap_or(0),
             finalized: number(meta_key::FINALIZED)?,
         };
+        let tail = tail_in(&meta)?.map(|t| t.from);
         let mut parts = Vec::with_capacity(q.parts.len());
         for (spec, conds) in &q.parts {
             let sel = spec.selector;
@@ -1134,7 +1266,7 @@ impl Store {
             let (indexed, rest): (Vec<_>, Vec<_>) = conds
                 .iter()
                 .partition(|(f, _)| spec.field_always_indexed(*f, min_topics));
-            let mut scan = Scan::new(&txn, &sel, &indexed, q.blocks)?;
+            let mut scan = Scan::new(&txn, spec, &indexed, q.blocks, tail)?;
             parts.push(Part {
                 head: scan.next(q.reverse)?,
                 scan,
@@ -1206,6 +1338,41 @@ fn put_jobs(meta: &mut redb::Table<&str, &[u8]>, jobs: &[BackfillJob]) -> Result
     Ok(())
 }
 
+fn tail_in(meta: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Option<Tail>> {
+    let Some(v) = meta.get(meta_key::TAIL)? else {
+        return Ok(None);
+    };
+    let v = v.value();
+    let (from, before) = v.split_at(v.len().min(8));
+    Ok(Some(Tail {
+        from: bytes_u64(from)?,
+        before: bytes_u64(before)?,
+    }))
+}
+
+fn put_tail(meta: &mut redb::Table<&str, &[u8]>, tail: Option<Tail>) -> Result<()> {
+    let version = match tail {
+        Some(t) => {
+            let v = [u64_bytes(t.from), u64_bytes(t.before)];
+            meta.insert(meta_key::TAIL, v.as_flattened())?;
+            TAIL_VERSION
+        }
+        None => {
+            meta.remove(meta_key::TAIL)?;
+            FORMAT_VERSION
+        }
+    };
+    meta.insert(meta_key::VERSION, u64_bytes(version).as_slice())?;
+    Ok(())
+}
+
+/// The topics of a stored log, without reading the rest of it.
+fn topics_of(stored: &[u8]) -> Result<Vec<B256>> {
+    // The first two fields of `StoredLog`.
+    let ((_, topics), _): (([u8; 20], Vec<[u8; 32]>), _) = postcard::take_from_bytes(stored)?;
+    Ok(topics.into_iter().map(B256::from).collect())
+}
+
 fn lower_min_topics(
     meta: &mut redb::Table<&str, &[u8]>,
     min_topics: BTreeMap<B256, usize>,
@@ -1223,7 +1390,7 @@ fn lower_min_topics(
     Ok(())
 }
 
-/// Inserts logs with their index entries; collects the blocks they are in and the smallest
+/// Inserts logs with their index entries (without `idx_field`: not those); collects the blocks they are in and the smallest
 /// topic count per event. Returns the decoded events.
 #[allow(clippy::too_many_arguments)]
 fn write_logs(
@@ -1234,7 +1401,7 @@ fn write_logs(
     view: ChainView,
     events: &mut redb::Table<(u64, u64), &[u8]>,
     idx_event: &mut redb::Table<&[u8], ()>,
-    idx_field: &mut redb::Table<&[u8], ()>,
+    idx_field: Option<&mut redb::Table<&[u8], ()>>,
     event_blocks: &mut BTreeMap<u64, (B256, Option<u64>)>,
     min_topics: &mut BTreeMap<B256, usize>,
     deltas: &mut Deltas,
@@ -1263,7 +1430,7 @@ fn write_logs(
             aggs.add(deltas, log.address, &sel, &fields, 1);
         }
         idx_event.insert(keys::event_key(&sel, b, i).as_slice(), ())?;
-        for (fi, w) in spec.index_words(&log.topics) {
+        for (fi, w) in idx_field.iter().flat_map(|_| spec.index_words(&log.topics)) {
             field_keys.push(keys::field_key(&sel, fi, &w, b, i));
         }
         let n = log.topics.len();
@@ -1288,8 +1455,10 @@ fn write_logs(
     }
     // Field values come in random order; sorted, neighbours land on the same page.
     field_keys.sort_unstable();
-    for k in &field_keys {
-        idx_field.insert(k.as_slice(), ())?;
+    if let Some(idx_field) = idx_field {
+        for k in &field_keys {
+            idx_field.insert(k.as_slice(), ())?;
+        }
     }
     Ok(out)
 }
@@ -1393,6 +1562,173 @@ mod tests {
         }
     }
 
+    const TOKEN: Address = address!("0x00000000000000000000000000000000000000aa");
+
+    fn word(n: u64) -> B256 {
+        B256::left_padding_from(&n.to_be_bytes())
+    }
+
+    /// Three transfers per block, `fork` changes them.
+    fn transfers(sel: B256, blocks: std::ops::Range<u64>, fork: u64) -> Vec<RawLog> {
+        let log = |b: u64, i: u64| {
+            let n = b * 3 + i + fork;
+            RawLog {
+                address: TOKEN,
+                topics: vec![sel, word(n * 7 % 5), word(n * 11 % 3)],
+                data: word(n).to_vec().into(),
+                block_number: b,
+                block_hash: word(b + fork),
+                block_timestamp: None,
+                tx_hash: B256::ZERO,
+                log_index: i,
+                removed: false,
+            }
+        };
+        blocks
+            .flat_map(|b| (0..3).map(move |i| log(b, i)))
+            .collect()
+    }
+
+    /// Everything the field index answers: each `from`, `to` and pair, both ways, counted and
+    /// limited, over several block ranges; and past values of an aggregate.
+    fn answers(store: &Store, reg: &Registry, aggs: &AggSet) -> Vec<Vec<Key>> {
+        let mut out = Vec::new();
+        for (from, to) in (0..5).flat_map(|f| (0..4).map(move |t| (f, t))) {
+            let conds = [(0, word(from)), (1, word(to))];
+            for (fields, blocks) in [&conds[..], &conds[..1], &conds[1..]]
+                .into_iter()
+                .flat_map(|f| [(0, u64::MAX), (0, 9), (8, 13), (25, 30)].map(|b| (f, b)))
+            {
+                for (reverse, limit) in [(false, None), (true, None), (true, Some(2))] {
+                    let q = Selection {
+                        parts: vec![(&reg.all_specs()[0], fields.to_vec())],
+                        contract: None,
+                        blocks,
+                        reverse,
+                        limit,
+                    };
+                    let mut keys = Vec::new();
+                    let mut f = |e: Event| {
+                        keys.push(e.key());
+                        Ok::<_, Error>(())
+                    };
+                    store.visit(reg, &q, Some(&mut f)).unwrap();
+                    let n = store.visit::<Error>(reg, &q, None).unwrap();
+                    assert_eq!(n, keys.len());
+                    out.push(keys);
+                }
+            }
+        }
+        for (user, block) in (0..5).flat_map(|u| [3, 12, 25].map(|b| (u, b))) {
+            let row = store.aggregate_row_at(reg, aggs, "sent", TOKEN, word(user), block);
+            out.push(vec![(row.unwrap().map_or(0, |r| r.count), 0)]);
+        }
+        out
+    }
+
+    #[test]
+    fn deferred_index_answers_like_the_direct_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let watches = [WatchSpec {
+            address: TOKEN,
+            signatures: vec!["Transfer(address,address,uint256)".into()],
+        }];
+        let reg = Registry::new(&watches).unwrap();
+        let sel = reg.selectors()[0];
+        let sent = Aggregate::sum("sent", "Transfer", "arg2").by("arg0");
+        let aggs = AggSet::resolve(vec![sent], &reg).unwrap();
+        let view = ChainView::default();
+        let open = |name: &str| {
+            let store = Store::open(dir.path().join(name), DEFAULT_CACHE_SIZE).unwrap();
+            store.init(1, &watches, 0).unwrap();
+            store.sync_aggregates(&reg, &aggs).unwrap();
+            store
+        };
+        let (direct, deferred) = (open("direct.db"), open("deferred.db"));
+        let write = |blocks: std::ops::Range<u64>, fork, defer| {
+            let logs = transfers(sel, blocks.clone(), fork);
+            for (store, defer) in [(&direct, false), (&deferred, defer)] {
+                store
+                    .apply(&reg, &aggs, &logs, &[], blocks.end, view, defer)
+                    .unwrap();
+            }
+        };
+        let same = |what: &str| {
+            assert!(
+                answers(&direct, &reg, &aggs) == answers(&deferred, &reg, &aggs),
+                "{what}"
+            );
+        };
+        let index = |store: &Store| -> Vec<Vec<u8>> {
+            let db = store.db();
+            let t = db.begin_read().unwrap().open_table(IDX_FIELD).unwrap();
+            let keys = t.iter().unwrap().map(|i| i.unwrap().0.value().to_vec());
+            keys.collect()
+        };
+        let version = || deferred.meta_u64(meta_key::VERSION).unwrap().unwrap();
+
+        write(0..10, 0, false);
+        assert_eq!(
+            (version(), deferred.tail().unwrap()),
+            (FORMAT_VERSION, None)
+        );
+        write(10..20, 0, true);
+        // Joins the tail even if not asked to.
+        write(20..30, 0, false);
+        let tail = Tail {
+            from: 10,
+            before: 30,
+        };
+        assert_eq!(deferred.tail().unwrap(), Some((tail, false)));
+        assert_eq!(version(), TAIL_VERSION);
+        assert!(index(&deferred).len() < index(&direct).len());
+        same("with a tail");
+
+        // Stopped before anything is written, and after some of it is.
+        deferred.stop.store(true, Ordering::Relaxed);
+        assert!(matches!(deferred.index_tail(&reg), Err(Error::Stopped)));
+        deferred.stop.store(false, Ordering::Relaxed);
+        {
+            let some = index(&direct).into_iter().step_by(3);
+            let db = deferred.db();
+            let txn = begin_write(&db).unwrap();
+            for k in some {
+                let mut t = txn.open_table(IDX_FIELD).unwrap();
+                t.insert(k.as_slice(), ()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        same("with an interrupted pass");
+
+        // Reorgs into the tail and below its start.
+        for (next, from) in [(25, 10), (7, 7)] {
+            for store in [&direct, &deferred] {
+                store.rollback(&reg, &aggs, next, view).unwrap();
+            }
+            assert_eq!(deferred.tail().unwrap().unwrap().0.from, from);
+            same("after a rollback");
+            write(next..30, next, false);
+            same("after writing again");
+        }
+
+        // Many sorted runs and many transactions.
+        deferred.index_tail_in(&reg, 10, 1).unwrap();
+        assert_eq!(
+            (version(), deferred.tail().unwrap()),
+            (FORMAT_VERSION, None)
+        );
+        assert!(index(&deferred) == index(&direct));
+        same("indexed");
+        write(30..35, 0, false);
+        assert!(index(&deferred) == index(&direct));
+        // A tail with no events in it.
+        deferred.rollback(&reg, &aggs, 30, view).unwrap();
+        direct.rollback(&reg, &aggs, 30, view).unwrap();
+        write(30..30, 0, true);
+        deferred.index_tail(&reg).unwrap();
+        assert!(index(&deferred) == index(&direct));
+    }
+
     #[test]
     fn format_upgrade_and_reconfigure() {
         let dir = tempfile::tempdir().unwrap();
@@ -1442,7 +1778,9 @@ mod tests {
             head: 5,
             finalized: None,
         };
-        store.apply(&reg, &aggs, &[log], &[], 6, view).unwrap();
+        store
+            .apply(&reg, &aggs, &[log], &[], 6, view, false)
+            .unwrap();
         assert_eq!(store.aggregate_rows("n", None).unwrap().len(), 1);
         let removed = [(watches[0].address, sel)];
         let n = store

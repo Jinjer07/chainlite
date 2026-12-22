@@ -4,6 +4,15 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Changed
+- The first sync of a large history is much faster: 10 million events took 1516 s, now about
+  2 minutes (without the network). Far behind the head, events are stored first and the index
+  by field values is built in sorted passes. Queries stay complete meanwhile, but `where_eq`
+  is slower on events not indexed yet. Peak memory rose from about 490 to 600 MB.
+- `SyncStatus::synced` turns true once that index is complete.
+- While part of the index is missing, the file has format version 4, which older releases
+  refuse to open. It is back to version 3 when the first sync is done.
+
 ## [0.4.1] — 2026-12-22
 
 ### Added

@@ -2,9 +2,10 @@
 //! needed is read.
 
 use alloy_primitives::B256;
-use redb::{OwnedRange, ReadOnlyTable, ReadTransaction};
+use redb::{OwnedRange, ReadOnlyTable, ReadTransaction, ReadableTable};
 
-use super::{IDX_EVENT, IDX_FIELD, keys};
+use super::{EVENTS, IDX_EVENT, IDX_FIELD, keys, topics_of};
+use crate::abi::EventSpec;
 use crate::error::Result;
 
 /// `(block, log_index)` of an event.
@@ -45,7 +46,7 @@ fn step(r: &mut OwnedRange<&'static [u8], ()>, reverse: bool) -> Result<Option<K
 }
 
 /// The events of one signature, optionally with given values of indexed fields.
-pub(super) enum Scan {
+pub(super) enum Scan<'a> {
     /// Walks one index range.
     Walk(OwnedRange<&'static [u8], ()>),
     /// Intersects several: each one in turn jumps to the candidate of the others, so the
@@ -56,16 +57,48 @@ pub(super) enum Scan {
         /// Keys still to visit; `None` when done.
         left: Option<(Key, Key)>,
     },
+    /// Walks all events of the signature and reads each to compare its fields: for blocks
+    /// that `idx_field` does not cover yet.
+    Filter {
+        walk: OwnedRange<&'static [u8], ()>,
+        events: ReadOnlyTable<(u64, u64), &'static [u8]>,
+        spec: &'a EventSpec,
+        fields: Vec<(u8, B256)>,
+    },
+    /// Two scans, the first one of lower blocks than the second.
+    Both(Box<[Scan<'a>; 2]>),
 }
 
-impl Scan {
+impl<'a> Scan<'a> {
     /// `fields`: position and value of each condition; every field must be always indexed.
+    /// `blocks`: first and last. `tail`: the first block `idx_field` does not cover, if any.
     pub fn new(
         txn: &ReadTransaction,
-        sel: &B256,
+        spec: &'a EventSpec,
         fields: &[(u8, B256)],
         blocks: (u64, u64),
+        tail: Option<u64>,
     ) -> Result<Self> {
+        let sel = &spec.selector;
+        if let Some(tail) = tail.filter(|t| !fields.is_empty() && *t <= blocks.1) {
+            let (lo, hi) = ((blocks.0.max(tail), 0), (blocks.1, u64::MAX));
+            let filter = Self::Filter {
+                walk: range(
+                    &txn.open_table(IDX_EVENT)?,
+                    &keys::event_prefix(sel),
+                    lo,
+                    hi,
+                )?,
+                events: txn.open_table(EVENTS)?,
+                spec,
+                fields: fields.to_vec(),
+            };
+            if tail <= blocks.0 {
+                return Ok(filter);
+            }
+            let indexed = Self::new(txn, spec, fields, (blocks.0, tail - 1), None)?;
+            return Ok(Self::Both(Box::new([indexed, filter])));
+        }
         let (lo, hi) = ((blocks.0, 0), (blocks.1, u64::MAX));
         Ok(match fields {
             [] => {
@@ -90,6 +123,29 @@ impl Scan {
     pub fn next(&mut self, reverse: bool) -> Result<Option<Key>> {
         match self {
             Self::Walk(r) => step(r, reverse),
+            Self::Filter {
+                walk,
+                events,
+                spec,
+                fields,
+            } => {
+                while let Some(k) = step(walk, reverse)? {
+                    let Some(v) = events.get(k)? else { continue };
+                    let words = spec.index_words(&topics_of(v.value())?);
+                    if fields.iter().all(|f| words.contains(f)) {
+                        return Ok(Some(k));
+                    }
+                }
+                Ok(None)
+            }
+            Self::Both(scans) => {
+                let [low, high] = &mut **scans;
+                let (first, second) = if reverse { (high, low) } else { (low, high) };
+                match first.next(reverse)? {
+                    Some(k) => Ok(Some(k)),
+                    None => second.next(reverse),
+                }
+            }
             Self::Intersect {
                 index,
                 prefixes,

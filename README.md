@@ -368,16 +368,21 @@ of memory:
 
 | | 1 million events | 10 million events |
 |---|---:|---:|
-| file (`ls -l`, not compacted) | 1.0 GB | 6.0 GB |
-| write speed at the end | 26,000 events/s | 2,300 events/s |
+| file (`ls -l`, not compacted) | 0.7 GB | 6.4 GB |
+| first sync, not counting the network | 8 s | about 2 min |
 | open after a crash | 0.02 s | 0.04 s |
 | newest 10 events | 0.02 ms | 0.02 ms |
-| computing balances for an existing file | 11 s | 82 s |
+| computing balances for an existing file | 3 s | 46 s |
 
-Writing slows down as the file grows, because addresses land on random pages of the index.
-Near the head this does not matter; expect the first sync of tens of millions of events to
-take hours. The page cache is 128 MiB, `.cache_size(bytes)` changes it.
-A full `count()` of 10 million events takes about 20 s when the file is not in memory.
+While the sync is far behind the head, it stores events first and adds the index by field
+values in sorted passes, the last one just before `wait_synced` returns. Queries are complete
+all the time; until a pass is done, `where_eq` reads the events not indexed yet, about 0.4 s
+per million of them. A pass sorts through a temporary file next to the database, about 160
+bytes per transfer. Aggregates are kept up to date with every batch and slow a first sync
+down: for a long history, add them once the file is synced.
+
+Peak memory was about 600 MB. The page cache is 128 MiB of it, `.cache_size(bytes)` changes
+it. A full `count()` of 10 million events takes 10 to 20 s when the file is not in memory.
 
 ## Comparison
 

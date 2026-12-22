@@ -26,6 +26,8 @@ pub(crate) struct SyncConfig {
 enum Step {
     Advanced,
     Idle,
+    /// Index the tail (see [`crate::store::Tail`]) before going on.
+    IndexTail,
 }
 
 pub(crate) struct Syncer {
@@ -105,12 +107,18 @@ impl Syncer {
         const MIN_BACKOFF: Duration = Duration::from_millis(200);
         let mut backoff = MIN_BACKOFF;
         loop {
-            let gate = Arc::clone(&self.shared);
-            let guard = gate.store.gate.read().await;
-            let result = self.step().await;
-            drop(guard);
+            let guard = Arc::clone(&self.shared.store.gate).read_owned().await;
+            let result = match self.step().await {
+                Ok(Step::IndexTail) => index_tail(Arc::clone(&self.shared), guard)
+                    .await
+                    .map(|()| Step::Advanced),
+                result => {
+                    drop(guard);
+                    result
+                }
+            };
             match result {
-                Ok(Step::Advanced) => backoff = MIN_BACKOFF,
+                Ok(Step::Advanced | Step::IndexTail) => backoff = MIN_BACKOFF,
                 Ok(Step::Idle) => {
                     backoff = MIN_BACKOFF;
                     self.idle().await;
@@ -159,14 +167,24 @@ impl Syncer {
             store.set_chain_view(view)?;
             self.view = view;
         }
+        let tail = store.tail()?;
         self.shared.status.send_modify(|s| {
             s.next_block = next;
             s.head = head;
             s.target = target;
-            s.synced = next > target;
+            s.synced = next > target && tail.is_none();
             s.last_error = None;
         });
 
+        let safe = match self.cfg.finality {
+            Finality::Finalized => target,
+            _ => target.saturating_sub(self.cfg.reorg_window),
+        };
+        if let Some((_, long)) = tail
+            && (long || next > safe)
+        {
+            return Ok(Step::IndexTail);
+        }
         if next > target {
             // The chain may have become shorter after a reorg: make sure our tip still exists.
             if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(next).await? {
@@ -177,13 +195,10 @@ impl Syncer {
             return self.backfill_added(next).await;
         }
 
-        let safe = match self.cfg.finality {
-            Finality::Finalized => target,
-            _ => target.saturating_sub(self.cfg.reorg_window),
-        };
         if next <= safe {
             let to = safe.min(next.saturating_add(self.range - 1));
-            self.backfill(next, to).await
+            // With more ranges to come, index the fields of all of them at once, afterwards.
+            self.backfill(next, to, to < safe).await
         } else {
             self.follow(next).await
         }
@@ -202,7 +217,7 @@ impl Syncer {
     }
 
     /// Range mode, far from the head: one `eth_getLogs` for many blocks.
-    async fn backfill(&mut self, from: u64, to: u64) -> Result<Step> {
+    async fn backfill(&mut self, from: u64, to: u64, defer: bool) -> Result<Step> {
         if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(from).await? {
             self.handle_reorg().await?;
             return Ok(Step::Advanced);
@@ -239,12 +254,14 @@ impl Syncer {
             &[header],
             to + 1,
             self.view,
+            defer,
         )?;
         if to - from + 1 >= self.range {
             self.grow_range();
         }
         info!(from, to, logs = n, "backfilled");
-        self.emit(events, to + 1);
+        let indexed = self.shared.store.tail()?.is_none();
+        self.emit(events, to + 1, indexed);
         Ok(Step::Advanced)
     }
 
@@ -394,9 +411,10 @@ impl Syncer {
             &[header],
             n + 1,
             self.view,
+            false,
         )?;
         debug!(block = n, logs = events.len(), "followed");
-        self.emit(events, n + 1);
+        self.emit(events, n + 1, true);
         Ok(Step::Advanced)
     }
 
@@ -489,10 +507,10 @@ impl Syncer {
         Ok(logs)
     }
 
-    fn emit(&self, events: Vec<crate::types::Event>, next: u64) {
+    fn emit(&self, events: Vec<crate::types::Event>, next: u64, indexed: bool) {
         self.shared.status.send_modify(|s| {
             s.next_block = next;
-            s.synced = next > s.target;
+            s.synced = next > s.target && indexed;
         });
         for ev in events {
             let _ = self.shared.notify.send(Notification::New(ev));
@@ -550,6 +568,27 @@ impl Syncer {
         }
         Ok(())
     }
+}
+
+/// Runs [`crate::store::Store::index_tail`] off the async runtime. `gate`, held until the
+/// file is let go of, keeps compaction away and makes `shutdown` wait.
+async fn index_tail(
+    shared: Arc<Shared>,
+    gate: tokio::sync::OwnedRwLockReadGuard<()>,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        info!("indexing the fields of the events loaded so far");
+        let result = shared.store.index_tail(&shared.registry);
+        drop(shared);
+        drop(gate);
+        if result.is_ok() {
+            info!(took = ?started.elapsed(), "indexed");
+        }
+        result
+    })
+    .await
+    .map_err(|e| Error::Storage(format!("indexing task failed: {e}")))?
 }
 
 fn filter_for(reg: &Registry, blocks: BlockSelector) -> LogFilter {
