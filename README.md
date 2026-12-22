@@ -19,7 +19,7 @@ Docker or a separate service.
 
 ```toml
 [dependencies]
-chainlite = "0.4"
+chainlite = "0.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -314,7 +314,7 @@ feature it subscribes to new blocks instead (`eth_subscribe("newHeads")`) and st
 events about as soon as they appear, without requests in between:
 
 ```toml
-chainlite = { version = "0.4", features = ["ws"] }
+chainlite = { version = "0.5", features = ["ws"] }
 ```
 
 ```rust,ignore
@@ -338,7 +338,7 @@ out, and an indexer that stores what it is given cannot tell. With the `verify` 
 ChainLite checks every block before storing it:
 
 ```toml
-chainlite = { version = "0.4", features = ["verify"] }
+chainlite = { version = "0.5", features = ["verify"] }
 ```
 
 ```rust,ignore
@@ -486,8 +486,7 @@ blocks or allow only a few requests per second. Use a provider with a key for lo
 - **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
   new blocks over WebSocket (`ws` feature).
 - **v0.4** ✓ — balances, sums and counts kept during sync; lazy queries; streaming export.
-- **v0.5** — aggregates per hour or day, Parquet export, `verify` on Base and Optimism (done,
-  not released yet).
+- **v0.5** ✓ — aggregates per hour or day, Parquet export, `verify` on Base and Optimism.
 - Later — several networks per file.
 
 ## Development
