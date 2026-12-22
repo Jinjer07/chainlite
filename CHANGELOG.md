@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-22
+
 ### Added
 - `Query::involving(address)`: every event with an address in any of its `address` fields,
   e.g. the transfers from a wallet and to it, each once. In the CLI: `query --wallet 0x…`.
@@ -243,7 +245,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/Jinjer07/chainlite/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Jinjer07/chainlite/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Jinjer07/chainlite/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/Jinjer07/chainlite/compare/v0.4.2...v0.4.3

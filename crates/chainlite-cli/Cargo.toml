@@ -16,7 +16,7 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
-chainlite = { path = "../chainlite", version = "=0.5.1", features = ["parquet", "verify", "ws"] }
+chainlite = { path = "../chainlite", version = "=0.5.2", features = ["parquet", "verify", "ws"] }
 serde_json.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
