@@ -7,7 +7,7 @@
 //! | `events`    | `(block, log_index)`                  | raw log (postcard)                 |
 //! | `idx_event` | `selector ‖ block ‖ log_index`        | `()`                               |
 //! | `idx_field` | `selector ‖ field ‖ word ‖ block ‖ log_index` | `()`                       |
-//! | `aggregates`| `keccak(name)[..8] ‖ contract ‖ group` | `count ‖ sum` (see [`crate::aggregate`]) |
+//! | `aggregates`| `keccak(name)[..8] ‖ contract ‖ group` | `count ‖ sum` (see [`crate::aggregate`]); with a period its start precedes the group |
 //!
 //! Every batch (events, index entries, block headers and the cursor) is written in one redb
 //! transaction, so a crash leaves the file either before or after the batch, never in between.
@@ -51,6 +51,11 @@ const UPGRADABLE_FROM: u64 = 2;
 /// The version of a file while it has a tail, so that releases that do not know about tails
 /// refuse it instead of missing events. Back to [`FORMAT_VERSION`] once the tail is indexed.
 const TAIL_VERSION: u64 = 4;
+/// The version of a file, with or without a tail, that keeps aggregates with periods:
+/// releases that do not know about them would mix up their rows.
+const PERIOD_VERSION: u64 = 5;
+/// Every version this release reads as it is.
+const READABLE: [u64; 3] = [FORMAT_VERSION, TAIL_VERSION, PERIOD_VERSION];
 /// Tails shorter than this many events are left until the sync catches up.
 const MIN_TAIL: u64 = 1_000_000;
 
@@ -149,6 +154,11 @@ impl StoredLog {
             tx_hash: l.tx_hash.0,
             timestamp,
         }
+    }
+
+    /// Releases before 0.5 stored the 0 that some providers send for an unknown time.
+    fn lacks_time(&self, block: u64) -> bool {
+        self.timestamp.is_none_or(|t| t == 0 && block != 0)
     }
 
     fn topics(&self) -> Vec<B256> {
@@ -423,7 +433,7 @@ impl Store {
                 .get(meta_key::VERSION)?
                 .ok_or_else(|| Error::Config("the file is not a ChainLite database".into()))?;
             let version = bytes_u64(version.value())?;
-            if ![FORMAT_VERSION, TAIL_VERSION, UPGRADABLE_FROM].contains(&version) {
+            if !READABLE.contains(&version) && version != UPGRADABLE_FROM {
                 return Err(Error::UnsupportedFormat {
                     found: version,
                     expected: FORMAT_VERSION,
@@ -457,7 +467,7 @@ impl Store {
             return Ok(None);
         };
         let version = bytes_u64(version.value())?;
-        if version != FORMAT_VERSION && version != TAIL_VERSION {
+        if !READABLE.contains(&version) {
             return Err(Error::UnsupportedFormat {
                 found: version,
                 expected: FORMAT_VERSION,
@@ -860,7 +870,14 @@ impl Store {
                 let sel = topics.first().copied();
                 if let Some(ev) = build_event(reg, (b, i), stored, view) {
                     if let Some(sel) = sel {
-                        aggs.add(&mut deltas, ev.address, &sel, &ev.fields, -1);
+                        aggs.add(
+                            &mut deltas,
+                            ev.address,
+                            &sel,
+                            ev.block_timestamp,
+                            &ev.fields,
+                            -1,
+                        )?;
                     }
                     removed.push(ev);
                 }
@@ -902,10 +919,54 @@ impl Store {
         let db = self.db();
         let txn = db.begin_read()?;
         let meta = txn.open_table(META)?;
-        match meta.get(meta_key::AGGREGATES)? {
-            Some(v) => serde_json::from_slice(v.value()).map_err(|e| Error::Storage(e.to_string())),
-            None => Ok(Vec::new()),
+        aggregates_in(&meta)
+    }
+
+    /// Blocks from `from` on, at most `limit`, with events whose block time is not known
+    /// (some providers leave it out), and where to look for more.
+    pub fn blocks_without_time(&self, from: u64, limit: usize) -> Result<(Vec<u64>, Option<u64>)> {
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let mut out = Vec::new();
+        for item in txn.open_table(EVENTS)?.range((from, 0u64)..)? {
+            let (k, v) = item?;
+            let (b, _) = k.value();
+            if out.last() == Some(&b) {
+                continue;
+            }
+            let stored: StoredLog = postcard::from_bytes(v.value())?;
+            if stored.lacks_time(b) {
+                if out.len() == limit {
+                    return Ok((out, Some(b)));
+                }
+                out.push(b);
+            }
         }
+        Ok((out, None))
+    }
+
+    /// Adds block times to events stored without.
+    pub fn put_times(&self, times: &[(u64, u64)]) -> Result<()> {
+        let db = self.db();
+        let txn = begin_write(&db)?;
+        {
+            let mut events = txn.open_table(EVENTS)?;
+            for (b, time) in times {
+                let logs: Vec<((u64, u64), Vec<u8>)> = events
+                    .range((*b, 0u64)..=(*b, u64::MAX))?
+                    .map(|item| item.map(|(k, v)| (k.value(), v.value().to_vec())))
+                    .collect::<std::result::Result<_, _>>()?;
+                for (key, v) in logs {
+                    let mut stored: StoredLog = postcard::from_bytes(&v)?;
+                    if stored.lacks_time(*b) {
+                        stored.timestamp = Some(*time);
+                        events.insert(key, postcard::to_allocvec(&stored)?.as_slice())?;
+                    }
+                }
+            }
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Makes the `aggregates` table hold exactly `aggs`: drops rows of aggregates no longer
@@ -925,7 +986,7 @@ impl Store {
             for a in stale.iter().chain(&fresh) {
                 let p = aggregate::prefix(a.name());
                 let mut hi = p.to_vec();
-                hi.extend_from_slice(&[0xff; 52]);
+                hi.extend_from_slice(&[0xff; aggregate::PERIOD_KEY - 8]);
                 table.retain_in(p.as_slice()..=hi.as_slice(), |_, _| false)?;
             }
             if !fresh.is_empty() {
@@ -943,7 +1004,14 @@ impl Store {
                     let Ok(fields) = spec.decode(&topics, &stored.data) else {
                         continue;
                     };
-                    only.add(&mut deltas, Address::from(stored.address), &sel, &fields, 1);
+                    only.add(
+                        &mut deltas,
+                        Address::from(stored.address),
+                        &sel,
+                        stored.timestamp,
+                        &fields,
+                        1,
+                    )?;
                     if deltas.len() > 300_000 {
                         put_deltas(&mut table, std::mem::take(&mut deltas))?;
                     }
@@ -951,34 +1019,109 @@ impl Store {
                 put_deltas(&mut table, deltas)?;
             }
             let defs = serde_json::to_vec(&aggs.defs).map_err(|e| Error::Storage(e.to_string()))?;
-            txn.open_table(META)?
-                .insert(meta_key::AGGREGATES, defs.as_slice())?;
+            let mut meta = txn.open_table(META)?;
+            meta.insert(meta_key::AGGREGATES, defs.as_slice())?;
+            put_version(&mut meta)?;
         }
         txn.commit()?;
         Ok(fresh.iter().map(|a| a.name().to_string()).collect())
     }
 
-    /// Rows of aggregate `name` (of one contract, if given), in key order.
+    /// Rows of aggregate `name` (of one contract, of periods starting in `time`, first and last
+    /// inclusive, if given), in key order.
     pub fn aggregate_rows(
         &self,
         name: &str,
         contract: Option<Address>,
+        time: Option<(u64, u64)>,
     ) -> Result<Vec<AggregateRow>> {
+        let (first, last) = time.unwrap_or((0, u64::MAX));
+        if first > last {
+            return Ok(Vec::new());
+        }
         let mut lo = aggregate::prefix(name).to_vec();
+        let mut hi = lo.clone();
         if let Some(c) = contract {
             lo.extend_from_slice(c.as_slice());
+            hi.extend_from_slice(c.as_slice());
+            if time.is_some() {
+                lo.extend_from_slice(&first.to_be_bytes());
+                hi.extend_from_slice(&last.to_be_bytes());
+            }
         }
-        let mut hi = lo.clone();
-        hi.resize(60, 0xff);
+        hi.resize(aggregate::PERIOD_KEY, 0xff);
         let db = self.db();
         let txn = db.begin_read()?;
         let t = txn.open_table(AGG)?;
-        t.range(lo.as_slice()..=hi.as_slice())?
-            .map(|item| {
-                let (k, v) = item?;
-                aggregate::row_from(k.value(), v.value())
-            })
-            .collect()
+        let mut rows = Vec::new();
+        for item in t.range(lo.as_slice()..=hi.as_slice())? {
+            let (k, v) = item?;
+            let row = aggregate::row_from(k.value(), v.value())?;
+            if row.period_start.is_none_or(|p| first <= p && p <= last) {
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// The rows of group `key` of aggregate `name`, which has periods, in key order. Seeks to
+    /// the key in every period instead of reading the other groups.
+    pub fn aggregate_series(
+        &self,
+        name: &str,
+        contract: Option<Address>,
+        time: Option<(u64, u64)>,
+        key: B256,
+    ) -> Result<Vec<AggregateRow>> {
+        let (first, last) = time.unwrap_or((0, u64::MAX));
+        let prefix = aggregate::prefix(name);
+        let row_key = |c: Address, period: u64| {
+            let mut k = prefix.to_vec();
+            k.extend_from_slice(c.as_slice());
+            k.extend_from_slice(&period.to_be_bytes());
+            k.extend_from_slice(key.as_slice());
+            k
+        };
+        let mut hi = prefix.to_vec();
+        hi.resize(aggregate::PERIOD_KEY, 0xff);
+        let db = self.db();
+        let txn = db.begin_read()?;
+        let t = txn.open_table(AGG)?;
+        let mut rows = Vec::new();
+        if first > last {
+            return Ok(rows);
+        }
+        let mut at = row_key(contract.unwrap_or(Address::ZERO), first);
+        while let Some(item) = t.range(at.as_slice()..=hi.as_slice())?.next() {
+            let (k, v) = item?;
+            let row = aggregate::row_from(k.value(), v.value())?;
+            if contract.is_some_and(|c| c != row.contract) {
+                break;
+            }
+            let period = row.period_start.unwrap_or(0);
+            let next = if period > last {
+                // On to the next contract.
+                let after = alloy_primitives::U160::from_be_bytes(row.contract.into_array());
+                let Some(after) = after.checked_add(alloy_primitives::U160::from(1)) else {
+                    break;
+                };
+                row_key(Address::from(after.to_be_bytes::<20>()), first)
+            } else if period < first {
+                row_key(row.contract, first)
+            } else if row.key < key {
+                row_key(row.contract, period)
+            } else {
+                if row.key == key {
+                    rows.push(row);
+                }
+                match period.checked_add(1) {
+                    Some(p) => row_key(row.contract, p),
+                    None => break,
+                }
+            };
+            at = next;
+        }
+        Ok(rows)
     }
 
     /// Row `(contract, key)` of aggregate `name` as it was after block `block`: the current
@@ -1051,7 +1194,7 @@ impl Store {
                 }
                 let topics = stored.topics();
                 if let Ok(fields) = spec.decode(&topics, &stored.data) {
-                    aggregate::add_one(rule, &mut deltas, contract, &fields, 1);
+                    aggregate::add_one(rule, &mut deltas, contract, None, &fields, 1)?;
                 }
             }
         }
@@ -1146,6 +1289,7 @@ impl Store {
                 // process dies before it gets there.
                 txn.open_table(AGG)?.retain(|_, _| false)?;
                 meta.remove(meta_key::AGGREGATES)?;
+                put_version(&mut meta)?;
             }
             put_jobs(&mut meta, &jobs)?;
             meta.insert(meta_key::WATCH, watch.as_slice())?;
@@ -1156,16 +1300,18 @@ impl Store {
 
     /// Writes back-filled logs of the first job's watches and moves that job to `job_next`
     /// (dropping it when done), atomically. The main cursor is not touched.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_backfill(
         &self,
         reg: &Registry,
         aggs: &AggSet,
         job: &BackfillJob,
         logs: &[RawLog],
+        headers: &[BlockHeader],
         job_next: u64,
         view: ChainView,
     ) -> Result<Vec<Event>> {
-        let header_ts = BTreeMap::new();
+        let header_ts = headers.iter().map(|h| (h.number, h.timestamp)).collect();
         let mut event_blocks: BTreeMap<u64, (B256, Option<u64>)> = BTreeMap::new();
         let mut min_topics: BTreeMap<B256, usize> = BTreeMap::new();
         let mut deltas = Deltas::new();
@@ -1351,19 +1497,37 @@ fn tail_in(meta: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Opt
 }
 
 fn put_tail(meta: &mut redb::Table<&str, &[u8]>, tail: Option<Tail>) -> Result<()> {
-    let version = match tail {
+    match tail {
         Some(t) => {
             let v = [u64_bytes(t.from), u64_bytes(t.before)];
             meta.insert(meta_key::TAIL, v.as_flattened())?;
-            TAIL_VERSION
         }
         None => {
             meta.remove(meta_key::TAIL)?;
-            FORMAT_VERSION
         }
+    }
+    put_version(meta)
+}
+
+/// Sets the format version to the lowest one that describes the file. To be called after
+/// every change of the tail or the list of aggregates.
+fn put_version(meta: &mut redb::Table<&str, &[u8]>) -> Result<()> {
+    let version = if aggregates_in(meta)?.iter().any(|a| a.period().is_some()) {
+        PERIOD_VERSION
+    } else if meta.get(meta_key::TAIL)?.is_some() {
+        TAIL_VERSION
+    } else {
+        FORMAT_VERSION
     };
     meta.insert(meta_key::VERSION, u64_bytes(version).as_slice())?;
     Ok(())
+}
+
+fn aggregates_in(meta: &impl ReadableTable<&'static str, &'static [u8]>) -> Result<Vec<Aggregate>> {
+    match meta.get(meta_key::AGGREGATES)? {
+        Some(v) => serde_json::from_slice(v.value()).map_err(|e| Error::Storage(e.to_string())),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// The topics of a stored log, without reading the rest of it.
@@ -1421,13 +1585,13 @@ fn write_logs(
             }
         };
         let (b, i) = (log.block_number, log.log_index);
-        let ts = log.block_timestamp.or_else(|| header_ts.get(&b).copied());
+        let ts = header_ts.get(&b).copied().or_else(|| log.time());
         let stored = StoredLog::from_raw(log, ts);
         let existed = events
             .insert((b, i), postcard::to_allocvec(&stored)?.as_slice())?
             .is_some();
         if !existed {
-            aggs.add(deltas, log.address, &sel, &fields, 1);
+            aggs.add(deltas, log.address, &sel, ts, &fields, 1)?;
         }
         idx_event.insert(keys::event_key(&sel, b, i).as_slice(), ())?;
         for (fi, w) in idx_field.iter().flat_map(|_| spec.index_words(&log.topics)) {
@@ -1747,7 +1911,12 @@ mod tests {
         let meta = store.meta().unwrap().unwrap();
         assert_eq!(meta.next_block, 5);
         assert!(store.aggregates().unwrap().is_empty());
-        assert!(store.aggregate_rows("balances", None).unwrap().is_empty());
+        assert!(
+            store
+                .aggregate_rows("balances", None, None)
+                .unwrap()
+                .is_empty()
+        );
         drop(store);
         assert_eq!(
             Store::open(&path, DEFAULT_CACHE_SIZE)
@@ -1781,13 +1950,13 @@ mod tests {
         store
             .apply(&reg, &aggs, &[log], &[], 6, view, false)
             .unwrap();
-        assert_eq!(store.aggregate_rows("n", None).unwrap().len(), 1);
+        assert_eq!(store.aggregate_rows("n", None, None).unwrap().len(), 1);
         let removed = [(watches[0].address, sel)];
         let n = store
             .reconfigure(&reg, &reg, &removed, &watches, vec![])
             .unwrap();
         assert_eq!(n, 1);
-        assert!(store.aggregate_rows("n", None).unwrap().is_empty());
+        assert!(store.aggregate_rows("n", None, None).unwrap().is_empty());
         assert!(store.aggregates().unwrap().is_empty());
         drop(store);
 
@@ -1796,5 +1965,75 @@ mod tests {
             Store::open(&path, DEFAULT_CACHE_SIZE).unwrap().meta(),
             Err(Error::UnsupportedFormat { found: 1, .. })
         ));
+    }
+
+    /// Releases before 0.5 must not touch rows with periods: they read the list of aggregates
+    /// without noticing the period.
+    #[test]
+    fn periods_raise_the_format_version() {
+        use crate::Period;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("t.db"), DEFAULT_CACHE_SIZE).unwrap();
+        let watches = [WatchSpec {
+            address: Address::repeat_byte(1),
+            signatures: vec!["Transfer(address,address,uint256)".into()],
+        }];
+        let reg = Registry::new(&watches).unwrap();
+        store.init(1, &watches, 0).unwrap();
+        let sync = |defs: Vec<Aggregate>| {
+            let aggs = AggSet::resolve(defs, &reg).unwrap();
+            store.sync_aggregates(&reg, &aggs).unwrap();
+            store.meta().unwrap().unwrap(); // still readable
+            store.meta_u64(meta_key::VERSION).unwrap()
+        };
+        let count = || Aggregate::count("n", "Transfer");
+        assert_eq!(sync(vec![count()]), Some(FORMAT_VERSION));
+        let per_day = vec![count().per(Period::Day)];
+        assert_eq!(sync(per_day.clone()), Some(PERIOD_VERSION));
+
+        // A tail does not lower it.
+        let aggs = AggSet::resolve(per_day, &reg).unwrap();
+        let view = ChainView::default();
+        store.apply(&reg, &aggs, &[], &[], 5, view, true).unwrap();
+        assert_eq!(store.meta_u64(meta_key::VERSION).unwrap(), Some(5));
+        assert_eq!(sync(vec![count()]), Some(TAIL_VERSION));
+        store.index_tail(&reg).unwrap();
+        assert_eq!(sync(vec![]), Some(FORMAT_VERSION));
+    }
+
+    /// Zero, stored by older releases, counts as an unknown time.
+    #[test]
+    fn unknown_times_are_found_and_filled_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("t.db"), DEFAULT_CACHE_SIZE).unwrap();
+        let put = |b: u64, i: u64, timestamp| {
+            let log = StoredLog {
+                address: [1; 20],
+                topics: vec![],
+                data: vec![],
+                block_hash: [0; 32],
+                tx_hash: [0; 32],
+                timestamp,
+            };
+            let txn = begin_write(&store.db()).unwrap();
+            let v = postcard::to_allocvec(&log).unwrap();
+            txn.open_table(EVENTS)
+                .unwrap()
+                .insert((b, i), v.as_slice())
+                .unwrap();
+            txn.commit().unwrap();
+        };
+        put(0, 0, Some(0)); // a genesis block may well have time 0
+        put(3, 0, None);
+        put(3, 7, Some(0));
+        put(4, 0, Some(44));
+        put(5, 1, Some(0));
+        put(6, 0, None);
+        let find = |from, limit| store.blocks_without_time(from, limit).unwrap();
+        assert_eq!(find(0, 10), (vec![3, 5, 6], None));
+        assert_eq!(find(0, 2), (vec![3, 5], Some(6)));
+        assert_eq!(find(6, 2), (vec![6], None));
+        store.put_times(&[(3, 33), (5, 55)]).unwrap();
+        assert_eq!(find(0, 10), (vec![6], None));
     }
 }

@@ -4,8 +4,10 @@
 use std::time::Duration;
 
 use chainlite::mock::{MockChain, MockLog};
-use chainlite::rpc::{BlockSelector, LogFilter};
-use chainlite::{Address, Bytes, ChainLite, U256, address};
+use chainlite::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
+use chainlite::{
+    Address, B256, BlockHeader, BlockReceipt, Bytes, ChainLite, RawLog, RpcError, U256, address,
+};
 
 const TRANSFER: &str = "event Transfer(address indexed from, address indexed to, uint256 value)";
 const TOKEN: Address = address!("0x00000000000000000000000000000000000000aa");
@@ -322,4 +324,64 @@ async fn backfill_of_an_added_contract_is_verified() {
         .collect();
     assert_eq!(token, direct(&chain));
     db.shutdown().await;
+}
+
+/// Sends block times with its logs, `off` seconds wrong.
+struct Clock {
+    chain: MockChain,
+    off: u64,
+}
+
+impl Rpc for Clock {
+    fn chain_id(&self) -> BoxFuture<'_, Result<u64, RpcError>> {
+        self.chain.chain_id()
+    }
+    fn block_number(&self) -> BoxFuture<'_, Result<u64, RpcError>> {
+        self.chain.block_number()
+    }
+    fn header(&self, tag: BlockTag) -> BoxFuture<'_, Result<Option<BlockHeader>, RpcError>> {
+        self.chain.header(tag)
+    }
+    fn logs<'a>(&'a self, f: &'a LogFilter) -> BoxFuture<'a, Result<Vec<RawLog>, RpcError>> {
+        Box::pin(async move {
+            let mut logs = self.chain.logs(f).await?;
+            for l in &mut logs {
+                let h = self.chain.header(BlockTag::Number(l.block_number)).await?;
+                l.block_timestamp = h.map(|h| h.timestamp + self.off);
+            }
+            Ok(logs)
+        })
+    }
+    fn receipts(&self, hash: B256) -> BoxFuture<'_, Result<Option<Vec<BlockReceipt>>, RpcError>> {
+        self.chain.receipts(hash)
+    }
+}
+
+#[tokio::test]
+async fn wrong_block_time_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = build_chain(30);
+    for (off, name) in [(0, "right.db"), (3600, "wrong.db")] {
+        let db = ChainLite::open(dir.path().join(name))
+            .rpc_client(Clock {
+                chain: chain.clone(),
+                off,
+            })
+            .verify_with(chain.clone())
+            .watch(TOKEN, [TRANSFER])
+            .from_block(0)
+            .reorg_window(4)
+            .poll_interval(Duration::from_millis(5))
+            .start()
+            .await
+            .unwrap();
+        if off == 0 {
+            wait(&db, 30).await;
+        } else {
+            let e = wait_rejected(&db).await;
+            assert!(e.contains("block time"), "{e}");
+            assert_eq!(db.events("Transfer").count().unwrap(), 0);
+        }
+        db.shutdown().await;
+    }
 }

@@ -70,8 +70,8 @@ No RPC at hand? `cargo run --example offline_demo` runs everything against an in
   (topics, e.g. `from`/`to`) use an index; other single-word fields (e.g. `value`) are
   matched by scanning the block range.
 - **Subscriptions** to new and reverted events.
-- **Balances and aggregates**: token balances, sums and counts grouped by a field, kept up
-  to date during sync and undone on reorgs — see [Balances and aggregates](#balances-and-aggregates).
+- **Balances and aggregates**: token balances, sums and counts, grouped by a field and per
+  hour or day, kept up to date during sync and undone on reorgs — see [Balances and aggregates](#balances-and-aggregates).
 - **Robust RPC handling**: adaptive `eth_getLogs` ranges (halve on "too many results", grow on
   success), exponential backoff on HTTP 429 / 5xx / network errors.
 - **Read-only mode** for scripts and test fixtures: `ChainLite::open_readonly("fixture.db")`.
@@ -144,13 +144,33 @@ let then = db.balance_at(usdc, alice, 21_000_000)?;
 let sent_then = db.aggregate("sent").contract(usdc).get_at(alice, 21_000_000)?;
 ```
 
-- Every row is keyed by contract and group, and holds a count and a signed 256-bit sum.
+Add `.per(Period::Hour)` or `.per(Period::Day)` for a row per hour or day (UTC):
+
+```rust
+use chainlite::{Aggregate, Period};
+
+    .aggregate(Aggregate::sum("volume", "Transfer", "value").per(Period::Day))
+    .aggregate(Aggregate::sum("sent hourly", "Transfer", "value").by("from").per(Period::Hour))
+
+for day in db.aggregate("volume").contract(usdc).all()? {
+    println!("{:?} {} transfers, {}", day.period_start, day.count, day.sum);
+}
+let hour = 1_767_225_600;                                              // Unix time the hour starts at
+let top = db.aggregate("sent hourly").time(hour..=hour).top(10)?;      // the largest senders of that hour
+let alice_by_hour = db.aggregate("sent hourly").series(alice)?;        // one address over time
+```
+
+- Every row is keyed by contract, period (if any) and group, and holds a count and a signed 256-bit sum.
 - Balances come from the indexed history only. For true balances start the file at the
   token's deployment; otherwise they are changes since the first block (and can be
   negative, like the zero address's, which mints draw from).
 - Past values (`balance_at`, `get_at`, `total_at`) store nothing extra: the events after the
   block are subtracted from the current row, so recent blocks are the fastest. The group
-  field must be `indexed`.
+  field must be `indexed`. They are not available for aggregates per hour or day.
+- Hours and days without events have no row. The time is that of the event's block. Most
+  providers send it with the logs; for those that do not (Arbitrum's public node sends 0),
+  one more request is made for every block with events, which makes the first sync slower.
+- A file with hourly or daily rows cannot be opened by releases before 0.5.
 - While the history of an added contract is loading, its rows are partial
   (`wait_backfilled` waits for it).
 - Aggregates are part of the configuration, like watches: one added to an existing file is
@@ -211,6 +231,13 @@ chainlite sync --db usdc.db --rpc $RPC --watch '…' \
   --balances Transfer --sum 'sent=Transfer.value by from' --count 'transfers=Transfer'
 chainlite balances  --db usdc.db --token 0xA0b8… --top 20      # or --holder 0x… [--at-block N]
 chainlite aggregate --db usdc.db sent --top 10 --csv           # no name: lists aggregates
+
+# per hour or day (UTC)
+chainlite sync --db usdc.db --rpc $RPC --watch '…' \
+  --sum 'volume=Transfer.value per day' --sum 'sent_hourly=Transfer.value by from per hour'
+chainlite aggregate --db usdc.db volume --since 2026-12-01 --csv
+chainlite aggregate --db usdc.db sent_hourly --key 0x28C6…     # one address over time
+
 chainlite compact --db usdc.db     # stop `sync` first; shrinks the file in place
 
 # verified sync: headers from a local Helios node (the CLI is built with `verify`)
@@ -425,7 +452,9 @@ blocks or allow only a few requests per second. Use a provider with a key for lo
 - **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
   new blocks over WebSocket (`ws` feature).
 - **v0.4** ✓ — balances, sums and counts kept during sync; lazy queries; streaming export.
-- Later — aggregates per day or hour, Parquet export, several networks per file.
+- **v0.5** — aggregates per hour or day (done, not released yet); Parquet export; `verify` on
+  OP Stack networks.
+- Later — several networks per file.
 
 ## Development
 

@@ -135,6 +135,14 @@ pub struct RawLog {
     pub removed: bool,
 }
 
+impl RawLog {
+    /// The block's time, if the provider sent it. Some send 0 for "unknown".
+    pub(crate) fn time(&self) -> Option<u64> {
+        self.block_timestamp
+            .filter(|t| *t != 0 || self.block_number == 0)
+    }
+}
+
 /// A decoded event stored in the database.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Event {

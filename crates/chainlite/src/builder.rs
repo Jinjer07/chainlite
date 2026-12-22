@@ -306,7 +306,9 @@ impl ChainLite {
 }
 
 /// Runs file work that may take long without holding up the async runtime.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| Error::Storage(format!("opening the file failed: {e}")))?
@@ -772,6 +774,7 @@ impl Builder {
         // Deleting events and computing aggregates takes seconds per million events.
         let (mut watches, watch_from) = (self.watches, self.watch_from);
         let drop_unwatched = self.drop_unwatched;
+        let resuming = meta.is_some();
         let (store, registry, aggs) = blocking(move || {
             match &meta {
                 Some(meta) => {
@@ -791,8 +794,21 @@ impl Builder {
                     info!(from_block = start, chain_id, "created new database");
                 }
             }
+            Ok((store, registry, aggs))
+        })
+        .await?;
+        let store = {
+            let stored = store.aggregates()?;
+            let mut defs = aggs.defs.iter();
+            if resuming && defs.any(|a| a.period().is_some() && !stored.contains(a)) {
+                crate::sync::fill_times(store, &rpc).await?
+            } else {
+                store
+            }
+        };
+        let (store, registry, aggs) = blocking(move || {
             let rebuilt = store.sync_aggregates(&registry, &aggs)?;
-            if meta.is_some() && !rebuilt.is_empty() {
+            if resuming && !rebuilt.is_empty() {
                 info!(aggregates = ?rebuilt, "computed aggregates from stored events");
             }
             Ok((store, registry, aggs))

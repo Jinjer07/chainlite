@@ -5,6 +5,7 @@
 //! so they are never out of step with them, and reorgs subtract what they remove.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Bound, RangeBounds};
 
 use alloy_dyn_abi::DynSolValue;
 use alloy_primitives::{Address, B256, I256, keccak256};
@@ -29,11 +30,42 @@ use crate::types::TypedEvent;
 /// let sent = Aggregate::sum("sent", "Transfer", "value").by("from");
 /// // Transfers per contract.
 /// let transfers = Aggregate::count("transfers", "Transfer");
+/// // Volume per day.
+/// use chainlite::Period;
+/// let volume = Aggregate::sum("volume", "Transfer", "value").per(Period::Day);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Aggregate {
     name: String,
     rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    period: Option<Period>,
+}
+
+/// The length of time a row of an aggregate covers; see [`Aggregate::per`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum Period {
+    /// An hour.
+    Hour,
+    /// A day, from midnight to midnight UTC.
+    Day,
+}
+
+impl Period {
+    /// Length in seconds.
+    pub fn seconds(self) -> u64 {
+        match self {
+            Period::Hour => 3600,
+            Period::Day => 86_400,
+        }
+    }
+
+    /// Start of the period that contains the Unix time `time`.
+    pub fn start_of(self, time: u64) -> u64 {
+        time - time % self.seconds()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +106,7 @@ impl Aggregate {
         Self {
             name: "balances".into(),
             rules: vec![rule(to, false), rule(from, true)],
+            period: None,
         }
     }
 
@@ -88,6 +121,7 @@ impl Aggregate {
                 value: Some(value.into()),
                 negate: false,
             }],
+            period: None,
         }
     }
 
@@ -101,6 +135,7 @@ impl Aggregate {
                 value: None,
                 negate: false,
             }],
+            period: None,
         }
     }
 
@@ -113,6 +148,26 @@ impl Aggregate {
             }
         }
         self
+    }
+
+    /// Keeps a separate row for every hour or day (UTC), by the time of the event's block.
+    /// Combines with [`by`](Self::by): one row per contract, period and group. Hours or days
+    /// without events have no row. With [`balances`](Self::balances) the rows are the changes
+    /// of the balances in each period.
+    ///
+    /// Read them with [`AggregateQuery::all`], [`series`](AggregateQuery::series) and
+    /// [`top`](AggregateQuery::top), narrowed by [`time`](AggregateQuery::time).
+    ///
+    /// Block times come with the logs from most providers. For those that leave them out, the
+    /// headers of the blocks are requested too, one per block with events.
+    pub fn per(mut self, period: Period) -> Self {
+        self.period = Some(period);
+        self
+    }
+
+    /// The period set with [`per`](Self::per).
+    pub fn period(&self) -> Option<Period> {
+        self.period
     }
 
     /// Renames the table (e.g. to keep balances of two different events apart).
@@ -133,6 +188,8 @@ impl Aggregate {
 pub struct AggregateRow {
     /// Contract that emitted the events.
     pub contract: Address,
+    /// Unix time the row's hour or day starts at; `None` without [`Aggregate::per`].
+    pub period_start: Option<u64>,
     /// The group key as an ABI word (zero for per-contract totals).
     pub key: B256,
     /// Number of events counted (for balances: transfers in plus out).
@@ -163,12 +220,14 @@ pub(crate) struct Resolved {
     pub group: Option<usize>,
     value: Option<usize>,
     negate: bool,
+    period: Option<Period>,
 }
 
 /// Accumulated row changes: key → (count, sum).
 pub(crate) type Deltas = BTreeMap<Vec<u8>, (i64, I256)>;
 
-/// Row key: `keccak(name)[..8] ‖ contract(20) ‖ group(32)`.
+/// Row key: `keccak(name)[..8] ‖ contract(20) ‖ group(32)`, or with a period
+/// `keccak(name)[..8] ‖ contract(20) ‖ period start (u64 BE) ‖ group(32)`.
 pub(crate) fn prefix(name: &str) -> [u8; 8] {
     let mut p = [0u8; 8];
     p.copy_from_slice(&keccak256(name.as_bytes())[..8]);
@@ -241,6 +300,7 @@ impl AggSet {
                         group,
                         value,
                         negate: rule.negate,
+                        period: def.period,
                     });
                 }
                 if !found {
@@ -258,21 +318,26 @@ impl AggSet {
         })
     }
 
-    /// Adds (`sign` 1) or removes (`sign` -1) one decoded event's contribution.
+    /// Whether events need the time of their block.
+    pub fn timed(&self) -> bool {
+        self.defs.iter().any(|d| d.period.is_some())
+    }
+
+    /// Adds (`sign` 1) or removes (`sign` -1) the contribution of one decoded event of a
+    /// block mined at `time`, which must be known if the set is [`timed`](Self::timed).
     pub fn add(
         &self,
         deltas: &mut Deltas,
         address: Address,
         selector: &B256,
+        time: Option<u64>,
         fields: &[(String, DynSolValue)],
         sign: i64,
-    ) {
-        let Some(rules) = self.by_sel.get(selector) else {
-            return;
-        };
-        for r in rules {
-            add_one(r, deltas, address, fields, sign);
+    ) -> Result<()> {
+        for r in self.by_sel.get(selector).into_iter().flatten() {
+            add_one(r, deltas, address, time, fields, sign)?;
         }
+        Ok(())
     }
 
     /// The rules of aggregate `name`, with the event they apply to.
@@ -293,13 +358,14 @@ pub(crate) fn add_one(
     r: &Resolved,
     deltas: &mut Deltas,
     address: Address,
+    time: Option<u64>,
     fields: &[(String, DynSolValue)],
     sign: i64,
-) {
+) -> Result<()> {
     let group = match r.group {
         Some(g) => match fields.get(g).and_then(|(_, v)| v.to_word().ok()) {
             Some(w) => w,
-            None => return,
+            None => return Ok(()),
         },
         None => B256::ZERO,
     };
@@ -307,7 +373,7 @@ pub(crate) fn add_one(
         Some(v) => match fields.get(v).map(|(_, v)| v) {
             Some(DynSolValue::Uint(u, _)) => I256::from_raw(*u),
             Some(DynSolValue::Int(i, _)) => *i,
-            _ => return,
+            _ => return Ok(()),
         },
         None => I256::ZERO,
     };
@@ -316,14 +382,24 @@ pub(crate) fn add_one(
     } else {
         value
     };
-    let mut key = Vec::with_capacity(60);
+    let mut key = Vec::with_capacity(PERIOD_KEY);
     key.extend_from_slice(&r.prefix);
     key.extend_from_slice(address.as_slice());
+    if let Some(p) = r.period {
+        let time = time.ok_or_else(|| Error::Inconsistent("an event without block time".into()))?;
+        key.extend_from_slice(&p.start_of(time).to_be_bytes());
+    }
     key.extend_from_slice(group.as_slice());
     let e = deltas.entry(key).or_insert((0, I256::ZERO));
     e.0 += sign;
     e.1 = e.1.wrapping_add(value);
+    Ok(())
 }
+
+/// Length of a row key.
+const KEY: usize = 60;
+/// Length of a row key with a period.
+pub(crate) const PERIOD_KEY: usize = 68;
 
 /// Row value: `count(i64 BE) ‖ sum(I256 BE, two's complement)`.
 pub(crate) fn encode_row(count: i64, sum: I256) -> [u8; 40] {
@@ -345,13 +421,20 @@ pub(crate) fn decode_row(v: &[u8]) -> Result<(i64, I256)> {
 }
 
 pub(crate) fn row_from(key: &[u8], value: &[u8]) -> Result<AggregateRow> {
-    if key.len() != 60 {
-        return Err(Error::Storage("corrupted aggregate key".into()));
-    }
+    let period_start = match key.len() {
+        KEY => None,
+        PERIOD_KEY => {
+            let mut t = [0u8; 8];
+            t.copy_from_slice(&key[28..36]);
+            Some(u64::from_be_bytes(t))
+        }
+        _ => return Err(Error::Storage("corrupted aggregate key".into())),
+    };
     let (count, sum) = decode_row(value)?;
     Ok(AggregateRow {
         contract: Address::from_slice(&key[8..28]),
-        key: B256::from_slice(&key[28..60]),
+        period_start,
+        key: B256::from_slice(&key[key.len() - 32..]),
         count: u64::try_from(count).unwrap_or(0),
         sum,
     })
@@ -374,6 +457,8 @@ pub struct AggregateQuery<'a> {
     shared: &'a crate::builder::Shared,
     name: String,
     contract: Option<Address>,
+    /// Period starts, first and last inclusive.
+    time: Option<(u64, u64)>,
 }
 
 impl std::fmt::Debug for AggregateQuery<'_> {
@@ -381,6 +466,7 @@ impl std::fmt::Debug for AggregateQuery<'_> {
         f.debug_struct("AggregateQuery")
             .field("name", &self.name)
             .field("contract", &self.contract)
+            .field("time", &self.time)
             .finish()
     }
 }
@@ -391,6 +477,7 @@ impl<'a> AggregateQuery<'a> {
             shared,
             name: name.to_string(),
             contract: None,
+            time: None,
         }
     }
 
@@ -400,21 +487,67 @@ impl<'a> AggregateQuery<'a> {
         self
     }
 
-    fn check(&self) -> Result<()> {
-        if self.shared.aggs.defs.iter().any(|a| a.name == self.name) {
-            Ok(())
-        } else {
-            Err(Error::Config(format!(
+    /// Only hours or days that start within `range` (Unix seconds). For an aggregate with
+    /// [`Aggregate::per`].
+    ///
+    /// ```no_run
+    /// # fn run(db: chainlite::ChainLite) -> chainlite::Result<()> {
+    /// // The ten largest senders of 1 January 2026, from
+    /// // `Aggregate::sum("sent", "Transfer", "value").by("from").per(Period::Day)`.
+    /// let day = 1_767_225_600;
+    /// for row in db.aggregate("sent").time(day..=day).top(10)? {
+    ///     println!("{} {}", row.key_address(), row.sum);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn time(mut self, range: impl RangeBounds<u64>) -> Self {
+        let first = match range.start_bound() {
+            Bound::Included(t) => Some(*t),
+            Bound::Excluded(t) => t.checked_add(1),
+            Bound::Unbounded => Some(0),
+        };
+        let last = match range.end_bound() {
+            Bound::Included(t) => Some(*t),
+            Bound::Excluded(t) => t.checked_sub(1),
+            Bound::Unbounded => Some(u64::MAX),
+        };
+        // An empty range: the first above the last.
+        self.time = Some(first.zip(last).unwrap_or((1, 0)));
+        self
+    }
+
+    fn check(&self) -> Result<&'a Aggregate> {
+        let shared: &'a crate::builder::Shared = self.shared;
+        let mut defs = shared.aggs.defs.iter();
+        let def = defs.find(|a| a.name == self.name).ok_or_else(|| {
+            Error::Config(format!(
                 "no aggregate named `{}`; register it with Builder::aggregate",
                 self.name
-            )))
+            ))
+        })?;
+        if self.time.is_some() && def.period.is_none() {
+            return Err(Error::Config(format!(
+                "aggregate `{}` has no periods to select by time; add Aggregate::per",
+                self.name
+            )));
         }
+        Ok(def)
+    }
+
+    /// For what has one row per key.
+    fn check_no_period(&self) -> Result<()> {
+        if self.check()?.period.is_some() {
+            return Err(Error::Config(format!(
+                "aggregate `{}` has a row per period; use series, all or top",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     fn check_ungrouped(&self) -> Result<()> {
-        self.check()?;
-        let mut defs = self.shared.aggs.defs.iter();
-        if defs.any(|a| a.name == self.name && a.rules.iter().any(|r| r.group.is_some())) {
+        self.check_no_period()?;
+        if self.check()?.rules.iter().any(|r| r.group.is_some()) {
             return Err(Error::Config(format!(
                 "aggregate `{}` is grouped by a field and has no per-contract total; use get, all or top",
                 self.name
@@ -435,7 +568,7 @@ impl<'a> AggregateQuery<'a> {
     /// The row of one group key, e.g. a holder's address. Needs [`contract`](Self::contract)
     /// when the aggregate covers several contracts.
     pub fn get(&self, key: impl FieldValue) -> Result<Option<AggregateRow>> {
-        self.check()?;
+        self.check_no_period()?;
         let key = key.to_word().map_err(Error::InvalidValue)?;
         match self.contract {
             Some(c) => self.shared.store.aggregate_row(&self.name, c, key),
@@ -443,7 +576,7 @@ impl<'a> AggregateQuery<'a> {
                 let rows: Vec<AggregateRow> = self
                     .shared
                     .store
-                    .aggregate_rows(&self.name, None)?
+                    .aggregate_rows(&self.name, None, None)?
                     .into_iter()
                     .filter(|r| r.key == key)
                     .collect();
@@ -474,7 +607,7 @@ impl<'a> AggregateQuery<'a> {
     /// # Ok(()) }
     /// ```
     pub fn get_at(&self, key: impl FieldValue, block: u64) -> Result<Option<AggregateRow>> {
-        self.check()?;
+        self.check_no_period()?;
         let key = key.to_word().map_err(Error::InvalidValue)?;
         let contract = self
             .contract
@@ -501,14 +634,33 @@ impl<'a> AggregateQuery<'a> {
         self.get(B256::ZERO)
     }
 
-    /// Every row, ordered by contract and key.
+    /// The rows of one group key, one per hour or day with events, ordered by contract and
+    /// time: e.g. what an address sent each day. For an aggregate with [`Aggregate::per`] and
+    /// [`by`](Aggregate::by); without `by`, [`all`](Self::all) is the series.
+    pub fn series(&self, key: impl FieldValue) -> Result<Vec<AggregateRow>> {
+        if self.check()?.period.is_none() {
+            return Err(Error::Config(format!(
+                "aggregate `{}` has no periods; use get, or add Aggregate::per",
+                self.name
+            )));
+        }
+        let key = key.to_word().map_err(Error::InvalidValue)?;
+        self.shared
+            .store
+            .aggregate_series(&self.name, self.contract, self.time, key)
+    }
+
+    /// Every row, ordered by contract, period (if any) and key.
     pub fn all(&self) -> Result<Vec<AggregateRow>> {
         self.check()?;
-        self.shared.store.aggregate_rows(&self.name, self.contract)
+        self.shared
+            .store
+            .aggregate_rows(&self.name, self.contract, self.time)
     }
 
     /// The `n` rows with the largest sums (for balances: the largest holders), largest
-    /// first. Reads every row.
+    /// first. Reads every row (of the [`time`](Self::time) selected). With
+    /// [`Aggregate::per`] every hour or day of a key counts separately.
     pub fn top(&self, n: usize) -> Result<Vec<AggregateRow>> {
         let mut rows = self.all()?;
         rows.sort_by(|a, b| b.sum.cmp(&a.sum).then(b.count.cmp(&a.count)));

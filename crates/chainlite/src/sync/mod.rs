@@ -4,11 +4,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy_primitives::BloomInput;
+use alloy_primitives::{B256, BloomInput};
 use tracing::{debug, info, warn};
 
 use crate::abi::Registry;
-use crate::builder::Shared;
+use crate::builder::{Shared, blocking};
 use crate::error::{Error, Result, RpcError};
 use crate::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
 use crate::store::ChainView;
@@ -258,13 +258,15 @@ impl Syncer {
             )));
         }
         let logs = self.clean(&registry, logs, from, to)?;
-        self.verify(&registry, from, to, &logs, &[header]).await?;
+        let mut headers = missing_times(&self.shared, &self.rpc, &logs, &[header]).await?;
+        headers.push(header);
+        self.verify(&registry, from, to, &logs, &headers).await?;
         let n = logs.len();
         let events = self.shared.store.apply(
             &self.shared.registry,
             &self.shared.aggs,
             &logs,
-            &[header],
+            &headers,
             to + 1,
             self.view,
             defer,
@@ -338,7 +340,8 @@ impl Syncer {
             return Ok(Step::Advanced);
         };
         let logs = self.clean(&reg, logs, from, to)?;
-        self.verify(&reg, from, to, &logs, &[]).await?;
+        let headers = missing_times(&self.shared, &self.rpc, &logs, &[]).await?;
+        self.verify(&reg, from, to, &logs, &headers).await?;
         if self.cfg.finality != Finality::Finalized && !self.tip_is_canonical(main_next).await? {
             self.handle_reorg().await?;
             return Ok(Step::Advanced);
@@ -349,6 +352,7 @@ impl Syncer {
             &self.shared.aggs,
             &job,
             &logs,
+            &headers,
             to + 1,
             self.view,
         )?;
@@ -523,6 +527,23 @@ impl Syncer {
                         reason: format!(
                             "the RPC's block hash {} differs from the trusted {}",
                             h.hash, th.hash
+                        ),
+                    });
+                }
+                // The time is not in the hash the RPC claims, and aggregates may rely on it.
+                let lo = logs.partition_point(|l| l.block_number < th.number);
+                let hi = logs.partition_point(|l| l.block_number <= th.number);
+                let times = logs[lo..hi].iter().filter_map(RawLog::time);
+                let of_header = headers.iter().filter(|h| h.number == th.number);
+                if let Some(t) = times
+                    .chain(of_header.map(|h| h.timestamp))
+                    .find(|t| *t != th.timestamp)
+                {
+                    return Err(Error::Verification {
+                        block: th.number,
+                        reason: format!(
+                            "the RPC's block time {t} differs from the trusted {}",
+                            th.timestamp
                         ),
                     });
                 }
@@ -736,6 +757,83 @@ fn may_contain_watched(header: &BlockHeader, reg: &Registry) -> bool {
         bloom.contains_input(BloomInput::Raw(address.as_slice()))
             && bloom.contains_input(BloomInput::Raw(selector.as_slice()))
     })
+}
+
+/// Headers of the blocks of `logs` whose time neither the logs nor `known` tell, if an
+/// aggregate needs it.
+async fn missing_times(
+    shared: &Shared,
+    rpc: &Arc<dyn Rpc>,
+    logs: &[RawLog],
+    known: &[BlockHeader],
+) -> Result<Vec<BlockHeader>> {
+    if !shared.aggs.timed() {
+        return Ok(Vec::new());
+    }
+    let mut blocks: Vec<(u64, B256)> = logs
+        .iter()
+        .filter(|l| l.time().is_none() && known.iter().all(|h| h.number != l.block_number))
+        .map(|l| (l.block_number, l.block_hash))
+        .collect();
+    blocks.dedup();
+    let headers = headers_of(rpc, blocks.iter().map(|b| b.0)).await?;
+    for ((n, hash), h) in blocks.iter().zip(&headers) {
+        if h.hash != *hash {
+            return Err(Error::Inconsistent(format!(
+                "block {n} changed during the request"
+            )));
+        }
+    }
+    Ok(headers)
+}
+
+/// The headers of `blocks`, in order.
+async fn headers_of(
+    rpc: &Arc<dyn Rpc>,
+    blocks: impl Iterator<Item = u64>,
+) -> Result<Vec<BlockHeader>> {
+    const PARALLEL: usize = 32;
+    let blocks: Vec<u64> = blocks.collect();
+    let mut out = Vec::with_capacity(blocks.len());
+    for chunk in blocks.chunks(PARALLEL) {
+        let headers = parallel(chunk.to_vec(), rpc, |rpc, n| async move {
+            call(&*rpc, |r| r.header(BlockTag::Number(n)))
+                .await?
+                .filter(|h| h.number == n)
+                .ok_or_else(|| Error::Inconsistent(format!("block {n} not found")))
+        });
+        out.extend(headers.await?);
+    }
+    Ok(out)
+}
+
+/// Adds the block times that events of an existing file lack, before an aggregate with
+/// periods is computed from them. Keeps what it has done if it is interrupted.
+pub(crate) async fn fill_times(
+    store: crate::store::Store,
+    rpc: &Arc<dyn Rpc>,
+) -> Result<crate::store::Store> {
+    const CHUNK: usize = 1024;
+    let store = Arc::new(store);
+    let mut from = Some(0);
+    let mut filled = 0;
+    while let Some(start) = from {
+        let s = Arc::clone(&store);
+        let (blocks, more) = blocking(move || s.blocks_without_time(start, CHUNK)).await?;
+        from = more;
+        if blocks.is_empty() {
+            break;
+        }
+        // A block that was reorganised since gets the time of its replacement. Its events are
+        // rolled back, with the same time, as soon as the sync starts.
+        let headers = headers_of(rpc, blocks.into_iter()).await?;
+        let times: Vec<(u64, u64)> = headers.iter().map(|h| (h.number, h.timestamp)).collect();
+        filled += times.len();
+        let s = Arc::clone(&store);
+        blocking(move || s.put_times(&times)).await?;
+        info!(blocks = filled, "added missing block times");
+    }
+    Arc::into_inner(store).ok_or_else(|| Error::Storage("the file is still in use".into()))
 }
 
 /// Runs `f` for all `items` at once; results are in the order of `items`.

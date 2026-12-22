@@ -4,6 +4,22 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- Aggregates per hour or day (UTC): `Aggregate::per(Period::Day)`, also grouped by a field.
+  `AggregateQuery::time` selects periods, `series` reads one key over time, and rows have a
+  `period_start`. In the CLI: `--sum 'volume=Transfer.value per day'`, and
+  `aggregate --since 2026-12-01 --until 2027-01-01`. Files that use them have format
+  version 5, which older releases refuse to open.
+- If an aggregate needs block times and the provider does not send them, the headers of the
+  blocks are requested. Times missing from an existing file are added when it opens.
+
+### Changed
+- `verify` also checks block times against the trusted headers.
+
+### Fixed
+- Events from providers that send 0 as the block time (Arbitrum's public node) had a
+  `block_timestamp` of 1970. It is now taken from the block header, or `None`.
+
 ## [0.4.3] — 2026-12-22
 
 ### Fixed

@@ -7,14 +7,16 @@
 //! $B big.db crash; $B big.db open       # reopen after the process died while writing
 //! $B big.db query; $B big.db aggregate  # queries; compute an aggregate from the events
 //! ```
+//!
+//! `KEEP=sent`, `sent-hourly` or `volume-hourly` with `sync` keeps that aggregate as well.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use chainlite::rpc::{BlockSelector, BlockTag, BoxFuture, LogFilter, Rpc};
 use chainlite::{
-    Address, Aggregate, B256, BlockHeader, Builder, ChainLite, RawLog, Result, RpcError, U256,
-    address, b256, primitives::keccak256,
+    Address, Aggregate, B256, BlockHeader, Builder, ChainLite, Period, RawLog, Result, RpcError,
+    U256, address, b256, primitives::keccak256,
 };
 
 const TOKEN: Address = address!("0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
@@ -144,7 +146,17 @@ async fn main() -> Result<()> {
         "sync" => {
             let events = env("EVENTS", 10_000_000);
             let head = events / PER_BLOCK - 1;
-            let db = builder(path, head).start().await?;
+            let sent = Aggregate::sum("sent", "Transfer", "value").by("from");
+            let volume = Aggregate::sum("volume", "Transfer", "value");
+            let b = builder(path, head);
+            let b = match std::env::var("KEEP").as_deref() {
+                Ok("sent") => b.aggregate(sent),
+                Ok("sent-hourly") => b.aggregate(sent.per(Period::Hour)),
+                Ok("volume-hourly") => b.aggregate(volume.per(Period::Hour)),
+                Ok(other) => panic!("unknown KEEP={other}"),
+                Err(_) => b,
+            };
+            let db = b.start().await?;
             for tenth in 1..=10 {
                 let t = Instant::now();
                 db.wait_for_block(head * tenth / 10).await?;
@@ -152,6 +164,18 @@ async fn main() -> Result<()> {
                 println!("{:>3}%  {rate:>9.0} events/s  {} MiB", tenth * 10, mib());
             }
             db.wait_synced().await?;
+            for a in db.aggregates() {
+                let q = || db.aggregate(a.name());
+                time("rows", || Ok(q().all()?.len()))?;
+                if a.period().is_some() {
+                    let hour = 1_700_000_000 / 3600 * 3600 + 3600;
+                    time("top 10 of an hour", || {
+                        Ok(q().time(hour..=hour).top(10)?.len())
+                    })?;
+                    let key = q().top(1)?[0].key;
+                    time("one key over time", || Ok(q().series(key)?.len()))?;
+                }
+            }
             db.shutdown().await;
             println!("synced {events} events in {:.1?}", t.elapsed());
         }

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use chainlite::{
     Address, Aggregate, AggregateRow, Bytes, ChainLite, CompactMode, DynSolValue, Event, Finality,
-    Notification, Query,
+    Notification, Period, Query,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -68,11 +68,12 @@ enum Cmd {
         #[arg(long)]
         balances: Option<String>,
         /// Keep a sum: `NAME=EVENT.FIELD` or `NAME=EVENT.FIELD by GROUP`, e.g.
-        /// `sent=Transfer.value by from`. Repeatable.
+        /// `sent=Transfer.value by from`. Add `per hour` or `per day` (UTC) for a row per
+        /// period: `volume=Transfer.value per day`. Repeatable.
         #[arg(long)]
         sum: Vec<String>,
-        /// Keep a count: `NAME=EVENT` or `NAME=EVENT by GROUP`, e.g. `transfers=Transfer`.
-        /// Repeatable.
+        /// Keep a count: `NAME=EVENT` or `NAME=EVENT by GROUP`, e.g. `transfers=Transfer`,
+        /// also with `per hour` or `per day`. Repeatable.
         ///
         /// Aggregates are part of the configuration: one added to an existing file is
         /// computed from its events, one left out is deleted.
@@ -107,9 +108,17 @@ enum Cmd {
         /// Only this contract.
         #[arg(long)]
         contract: Option<Address>,
-        /// Print only the row of this group key (an address or a number).
+        /// Print only the row of this group key (an address or a number); its row in every
+        /// period for an aggregate per hour or day.
         #[arg(long)]
         key: Option<String>,
+        /// Only hours or days from this time on: `2026-12-22`, `2026-12-22T15:00` (UTC) or Unix
+        /// seconds. For an aggregate per hour or day.
+        #[arg(long, value_parser = parse_time, conflicts_with = "at_block")]
+        since: Option<u64>,
+        /// Only hours or days that start before this time, written as for `--since`.
+        #[arg(long, value_parser = parse_time, conflicts_with = "at_block")]
+        until: Option<u64>,
         /// With `--key` and `--contract`: the row at the end of this block instead of now.
         #[arg(long, requires_all = ["key", "contract"])]
         at_block: Option<u64>,
@@ -339,6 +348,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             name,
             contract,
             key,
+            since,
+            until,
             at_block,
             top,
             by_count,
@@ -355,7 +366,16 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(c) = contract {
                 q = q.contract(c);
             }
+            if since.is_some() || until.is_some() {
+                q = q.time(since.unwrap_or(0)..until.unwrap_or(u64::MAX));
+            }
+            let defs = db.aggregates();
+            let period = defs
+                .iter()
+                .find(|a| a.name() == name)
+                .and_then(Aggregate::period);
             let rows = match (key, top) {
+                (Some(k), _) if period.is_some() && at_block.is_none() => q.series(k.as_str())?,
                 (Some(k), _) => match at_block {
                     Some(b) => q.get_at(k.as_str(), b)?.into_iter().collect(),
                     None => q.get(k.as_str())?.into_iter().collect(),
@@ -364,7 +384,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 (None, Some(n)) => q.top(n)?,
                 (None, None) => q.all()?,
             };
-            print_rows(&rows, q.key_type(), csv);
+            print_rows(&rows, q.key_type(), period, csv);
         }
         Cmd::Compact { db, quick } => {
             let mode = if quick {
@@ -415,11 +435,24 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `NAME=EVENT.FIELD [by GROUP]` (sum) or `NAME=EVENT [by GROUP]` (count).
+/// `NAME=EVENT.FIELD [by GROUP] [per PERIOD]` (sum) or `NAME=EVENT [by GROUP] [per PERIOD]`
+/// (count).
 fn parse_aggregate(spec: &str, sum: bool) -> Result<Aggregate, String> {
     let (name, rest) = spec
         .split_once('=')
         .ok_or_else(|| format!("`{spec}`: expected NAME=EVENT…"))?;
+    let (rest, period) = match rest.rsplit_once(" per ") {
+        Some((r, p)) => match p.trim() {
+            "hour" => (r, Some(Period::Hour)),
+            "day" => (r, Some(Period::Day)),
+            _ => {
+                return Err(format!(
+                    "`{spec}`: expected `per hour` or `per day` at the end"
+                ));
+            }
+        },
+        None => (rest, None),
+    };
     let (what, group) = match rest.split_once(" by ") {
         Some((w, g)) => (w.trim(), Some(g.trim())),
         None => (rest.trim(), None),
@@ -432,10 +465,80 @@ fn parse_aggregate(spec: &str, sum: bool) -> Result<Aggregate, String> {
     } else {
         Aggregate::count(name.trim(), what)
     };
-    Ok(match group {
+    let agg = match group {
         Some(g) => agg.by(g),
         None => agg,
+    };
+    Ok(match period {
+        Some(p) => agg.per(p),
+        None => agg,
     })
+}
+
+/// `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM` (UTC) or Unix seconds.
+fn parse_time(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let invalid =
+        || format!("invalid time `{s}`: use 2026-12-22, 2026-12-22T15:00 or Unix seconds");
+    if let Ok(t) = s.parse() {
+        return Ok(t);
+    }
+    let digits = |s: &str, len: usize| -> Option<u64> {
+        let all = s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+        all.then(|| s.parse().ok()).flatten()
+    };
+    let parse = || -> Option<u64> {
+        let s = s.strip_suffix('Z').unwrap_or(s);
+        let (date, time) = match s.split_once(['T', ' ']) {
+            Some((d, t)) => (d, Some(t)),
+            None => (s, None),
+        };
+        let mut parts = date.split('-');
+        let year = digits(parts.next()?, 4)?;
+        let (month, day) = (digits(parts.next()?, 2)?, digits(parts.next()?, 2)?);
+        let secs = match time {
+            None => 0,
+            Some(t) => {
+                let (h, m) = t.split_once(':')?;
+                let (h, m) = (digits(h, 2)?, digits(m, 2)?);
+                (h < 24 && m < 60).then_some(h * 3600 + m * 60)?
+            }
+        };
+        if parts.next().is_some() || year < 1970 || !(1..=12).contains(&month) || day == 0 {
+            return None;
+        }
+        // Days since 1970-01-01; years start in March, so that a leap day comes last.
+        let y = if month <= 2 { year - 1 } else { year };
+        let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+        let days = y * 365 + y / 4 - y / 100 + y / 400 + day_of_year - 719_468;
+        // Not 31 April and the like.
+        (civil(days) == (year, month, day)).then_some(days * 86_400 + secs)
+    };
+    parse().ok_or_else(invalid)
+}
+
+/// Year, month and day of a number of days since 1970-01-01.
+fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = era * 400 + yoe + u64::from(month <= 2);
+    (year, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// The start of a period: `2026-12-22` for days, `2026-12-22T15:00Z` otherwise.
+fn format_period(start: u64, period: Period) -> String {
+    let (y, m, d) = civil(start / 86_400);
+    match period {
+        Period::Day => format!("{y:04}-{m:02}-{d:02}"),
+        _ => {
+            let min = start % 86_400 / 60;
+            format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}Z", min / 60, min % 60)
+        }
+    }
 }
 
 /// A group key, written according to its Solidity type (`None`: no group).
@@ -450,35 +553,26 @@ fn format_key(r: &AggregateRow, ty: Option<&str>) -> String {
     }
 }
 
-fn print_rows(rows: &[AggregateRow], key_type: Option<&str>, csv: bool) {
+fn print_rows(rows: &[AggregateRow], key_type: Option<&str>, period: Option<Period>, csv: bool) {
     // A `--count` aggregate: every sum is zero.
     let counts_only = rows.iter().all(|r| r.sum.is_zero());
     if csv {
-        println!("contract,key,count,sum");
+        let period = if period.is_some() { "period," } else { "" };
+        println!("contract,{period}key,count,sum");
     }
+    let sep = if csv { "," } else { " " };
     for r in rows {
+        let start = r.period_start.zip(period);
+        let start = start.map_or(String::new(), |(t, p)| format_period(t, p) + sep);
+        let key = format_key(r, key_type);
         if csv {
-            println!(
-                "{},{},{},{}",
-                r.contract,
-                format_key(r, key_type),
-                r.count,
-                r.sum
-            );
+            println!("{},{start}{key},{},{}", r.contract, r.count, r.sum);
         } else if counts_only {
-            println!(
-                "{} {} count={}",
-                r.contract,
-                format_key(r, key_type),
-                r.count
-            );
+            println!("{} {start}{key} count={}", r.contract, r.count);
         } else {
             println!(
-                "{} {} count={} sum={}",
-                r.contract,
-                format_key(r, key_type),
-                r.count,
-                r.sum
+                "{} {start}{key} count={} sum={}",
+                r.contract, r.count, r.sum
             );
         }
     }
@@ -614,6 +708,56 @@ fn format_value(v: &DynSolValue) -> String {
 mod tests {
     use super::*;
     use chainlite::{B256, U256};
+
+    #[test]
+    fn times() {
+        for (text, t) in [
+            ("1970-01-01", 0),
+            ("2000-02-29", 951_782_400),
+            ("2026-01-01", 1_767_225_600),
+            ("2100-03-01", 4_107_542_400),
+        ] {
+            assert_eq!(parse_time(text), Ok(t), "{text}");
+            assert_eq!(format_period(t, Period::Day), text);
+        }
+        assert_eq!(parse_time("2026-01-01T15:30Z"), Ok(1_767_225_600 + 55_800));
+        assert_eq!(parse_time("1767225600"), Ok(1_767_225_600));
+        assert_eq!(
+            format_period(1_767_225_600 + 54_000, Period::Hour),
+            "2026-01-01T15:00Z"
+        );
+        // Every day of 400 years, there and back.
+        for d in 0..146_097 {
+            let text = format_period(d * 86_400, Period::Day);
+            assert_eq!(parse_time(&text), Ok(d * 86_400), "{text}");
+        }
+        for bad in [
+            "2026-02-29",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-1-1",
+            "2026-01-01T24:00",
+            "x",
+        ] {
+            assert!(parse_time(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn aggregate_definitions() {
+        let volume = Aggregate::sum("v", "Transfer", "value");
+        for (text, agg) in [
+            ("v=Transfer.value", volume.clone()),
+            ("v=Transfer.value per day", volume.clone().per(Period::Day)),
+            (
+                "v = Transfer.value by from per hour",
+                volume.by("from").per(Period::Hour),
+            ),
+        ] {
+            assert_eq!(parse_aggregate(text, true), Ok(agg), "{text}");
+        }
+        assert!(parse_aggregate("v=Transfer.value per week", true).is_err());
+    }
 
     #[test]
     fn values_as_json_and_csv() {

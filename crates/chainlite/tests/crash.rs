@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use chainlite::mock::{MockChain, MockLog};
 use chainlite::rpc::{BlockSelector, LogFilter};
 use chainlite::{
-    Address, Aggregate, B256, ChainLite, CompactMode, Error, Event, I256, U256, address,
+    Address, Aggregate, B256, ChainLite, CompactMode, Error, Event, I256, Period, U256, address,
 };
 
 const TRANSFER: &str = "event Transfer(address indexed from, address indexed to, uint256 value)";
@@ -73,6 +73,10 @@ fn configure(path: &Path, chain: &MockChain, both: bool, aggregates: u64) -> cha
     if aggregates & 4 != 0 {
         b = b.aggregate(Aggregate::count("transfers", "Transfer"));
     }
+    if aggregates & 8 != 0 {
+        let hourly = Aggregate::sum("hourly", "Transfer", "value").by("to");
+        b = b.aggregate(hourly.per(Period::Hour));
+    }
     b
 }
 
@@ -86,7 +90,8 @@ async fn child() {
     let round: u64 = std::env::var("CRASH_CHILD_ROUND").unwrap().parse().unwrap();
     let chain = chain(round);
     std::fs::write(format!("{path}.ready"), b"").unwrap();
-    let db = configure(Path::new(&path), &chain, seed & 1 != 0, seed >> 1 & 7)
+    let aggregates = seed >> 1 & 7 | seed >> 2 & 8;
+    let db = configure(Path::new(&path), &chain, seed & 1 != 0, aggregates)
         .start()
         .await
         .unwrap();
@@ -98,12 +103,15 @@ async fn child() {
     }
 }
 
-type Rows = BTreeMap<(Address, B256), (u64, I256)>;
+/// (contract, period start, key) → (count, sum).
+type Rows = BTreeMap<(Address, Option<u64>, B256), (u64, I256)>;
 
 fn expected(name: &str, events: &[Event]) -> Rows {
     let mut rows = Rows::new();
-    let mut add = |contract, key, value| {
-        let e = rows.entry((contract, key)).or_insert((0, I256::ZERO));
+    let mut add = |contract, period, key, value| {
+        let e = rows
+            .entry((contract, period, key))
+            .or_insert((0, I256::ZERO));
         e.0 += 1;
         e.1 += value;
     };
@@ -113,11 +121,17 @@ fn expected(name: &str, events: &[Event]) -> Rows {
         let v = I256::from_raw(e.uint("value").unwrap());
         match name {
             "balances" => {
-                add(e.address, to, v);
-                add(e.address, from, -v);
+                add(e.address, None, to, v);
+                add(e.address, None, from, -v);
             }
-            "sent" => add(e.address, from, v),
-            _ => add(e.address, B256::ZERO, I256::ZERO),
+            "sent" => add(e.address, None, from, v),
+            "hourly" => {
+                // The time `MockChain` gives a block.
+                let time = 1_700_000_000 + e.block_number * 12;
+                assert_eq!(e.block_timestamp, Some(time));
+                add(e.address, Some(time / 3600 * 3600), to, v);
+            }
+            _ => add(e.address, None, B256::ZERO, I256::ZERO),
         }
     }
     rows
@@ -150,7 +164,7 @@ fn check(db: &ChainLite, context: &str) -> Vec<Event> {
             .all()
             .unwrap()
             .into_iter()
-            .map(|r| ((r.contract, r.key), (r.count, r.sum)))
+            .map(|r| ((r.contract, r.period_start, r.key), (r.count, r.sum)))
             .collect();
         assert_eq!(rows, expected(a.name(), &events), "{context}: {}", a.name());
     }
@@ -230,7 +244,7 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
 
     // The survivor catches up and holds exactly what the chain does.
     let chain = chain(rounds);
-    let db = configure(&path, &chain, true, 7).start().await.unwrap();
+    let db = configure(&path, &chain, true, 15).start().await.unwrap();
     tokio::time::timeout(TIMEOUT, async {
         db.wait_for_block(chain.head()).await.unwrap();
         db.wait_backfilled().await.unwrap();
@@ -238,7 +252,7 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
     .await
     .unwrap();
     let events = check(&db, "at the end");
-    assert_eq!(db.aggregates().len(), 3);
+    assert_eq!(db.aggregates().len(), 4);
     let direct = chain.logs_direct(&LogFilter {
         addresses: vec![A, B],
         topic0: vec![],

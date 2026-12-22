@@ -76,7 +76,7 @@ mod types;
 pub mod verify;
 
 pub use abi::FieldValue;
-pub use aggregate::{Aggregate, AggregateQuery, AggregateRow};
+pub use aggregate::{Aggregate, AggregateQuery, AggregateRow, Period};
 pub use builder::{Builder, ChainLite, Subscription, TypedSubscription};
 pub use error::{Error, Result, RpcError};
 pub use query::{Query, TypedQuery};
