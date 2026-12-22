@@ -9,11 +9,11 @@ Docker or a separate service.
 
 > Think *SQLite for blockchain data*. Server indexers such as rindexer are the Postgres.
 
-> **0.4:** [balances, sums and counts](#balances-and-aggregates) kept during sync, also at
-> past blocks; [queries](#queries) that read only what they return; streaming export.
-> Files from 0.2 and 0.3 are upgraded when opened, and older versions cannot open them
-> afterwards. With the `verify` feature every stored log is checked against headers from a
-> trusted light client — see [Verification](#verification).
+> **0.5:** sums and counts [per hour or day](#balances-and-aggregates),
+> [export to Parquet](#export-to-parquet), and [verification](#verification) of every stored
+> log against trusted headers on Base and Optimism too. Files from 0.2 on are upgraded when
+> opened; versions before 0.4 cannot open them afterwards, nor those before 0.5 files with
+> hourly or daily rows.
 
 ## Quick start
 

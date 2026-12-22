@@ -17,7 +17,6 @@ All notable changes are documented here. The project follows [Semantic Versionin
   version 5, which older releases refuse to open.
 - If an aggregate needs block times and the provider does not send them, the headers of the
   blocks are requested. Times missing from an existing file are added when it opens.
-
 - `verify` works on Base and Optimism.
 
 ### Changed
