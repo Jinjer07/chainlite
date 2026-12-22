@@ -155,15 +155,27 @@ impl<'a> Query<'a> {
     /// Names of the fields the selected events can have, in declaration order, each once:
     /// the columns of a table of the results.
     pub fn field_names(&self) -> Result<Vec<String>> {
-        let mut names: Vec<String> = Vec::new();
+        Ok(self.fields()?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// [`field_names`](Self::field_names) with the Solidity types; an empty one if events
+    /// disagree.
+    pub(crate) fn fields(&self) -> Result<Vec<(String, String)>> {
+        let mut fields: Vec<(String, String)> = Vec::new();
         for (spec, _) in self.parts()? {
-            for n in (0..=u8::MAX).map_while(|i| spec.field_name(i)) {
-                if !names.iter().any(|x| x == n) {
-                    names.push(n.to_string());
+            for i in 0..=u8::MAX {
+                let Some(name) = spec.field_name(i) else {
+                    break;
+                };
+                let ty = spec.field_type(usize::from(i));
+                match fields.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, t)) if t != ty => t.clear(),
+                    Some(_) => {}
+                    None => fields.push((name.to_string(), ty.to_string())),
                 }
             }
         }
-        Ok(names)
+        Ok(fields)
     }
 
     /// The event signatures that can match, with the conditions by field position.
@@ -328,6 +340,11 @@ impl<'a, E: TypedEvent> TypedQuery<'a, E> {
     /// Number of matching events.
     pub fn count(self) -> Result<usize> {
         self.inner.count()
+    }
+
+    #[cfg(feature = "parquet")]
+    pub(crate) fn into_inner(self) -> Query<'a> {
+        self.inner
     }
 
     fn map(self, f: impl FnOnce(Query<'a>) -> Query<'a>) -> Self {

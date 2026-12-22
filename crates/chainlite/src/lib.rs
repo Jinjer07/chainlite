@@ -56,6 +56,10 @@
 //! With the `verify` feature every block is checked against headers from a trusted node,
 //! e.g. a local Helios light client; see [`Builder::verify`] (requires the feature).
 
+//!
+//! With the `parquet` feature, `Query::write_parquet` and `AggregateQuery::write_parquet`
+//! export to files for DuckDB, pandas and the like.
+
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
@@ -63,6 +67,8 @@ mod abi;
 mod aggregate;
 mod builder;
 mod error;
+#[cfg(feature = "parquet")]
+mod export;
 #[cfg(feature = "ws")]
 mod heads;
 pub mod mock;
@@ -85,6 +91,9 @@ pub use types::{
     BlockHeader, BlockReceipt, Event, Finality, Notification, RawLog, ReceiptLog, Status,
     SyncStatus, Typed, TypedEvent,
 };
+
+#[doc(hidden)]
+pub use types::value_json;
 
 pub use alloy_dyn_abi::DynSolValue;
 /// Re-export of [`alloy_sol_types`], used by [`sol!`].

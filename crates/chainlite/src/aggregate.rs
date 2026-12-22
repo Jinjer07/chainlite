@@ -170,6 +170,12 @@ impl Aggregate {
         self.period
     }
 
+    /// Whether it adds up a field, rather than only counting events.
+    #[cfg(feature = "parquet")]
+    pub(crate) fn sums(&self) -> bool {
+        self.rules.iter().any(|r| r.value.is_some())
+    }
+
     /// Renames the table (e.g. to keep balances of two different events apart).
     pub fn named(mut self, name: &str) -> Self {
         self.name = name.into();
@@ -516,7 +522,7 @@ impl<'a> AggregateQuery<'a> {
         self
     }
 
-    fn check(&self) -> Result<&'a Aggregate> {
+    pub(crate) fn check(&self) -> Result<&'a Aggregate> {
         let shared: &'a crate::builder::Shared = self.shared;
         let mut defs = shared.aggs.defs.iter();
         let def = defs.find(|a| a.name == self.name).ok_or_else(|| {

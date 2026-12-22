@@ -107,6 +107,10 @@ pub enum Error {
     #[error("cannot decode event: {0}")]
     Decode(String),
 
+    /// A Parquet file could not be written (`parquet` feature).
+    #[error("export failed: {0}")]
+    Export(String),
+
     /// The background synchroniser has stopped.
     #[error("synchronisation stopped")]
     Stopped,

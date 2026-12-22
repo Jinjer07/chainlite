@@ -5,6 +5,9 @@ All notable changes are documented here. The project follows [Semantic Versionin
 ## [Unreleased]
 
 ### Added
+- Export to Parquet (`parquet` feature): `Query::write_parquet`, `TypedQuery::write_parquet`
+  and `AggregateQuery::write_parquet`; in the CLI `query --parquet FILE` and
+  `aggregate --parquet FILE`.
 - Aggregates per hour or day (UTC): `Aggregate::per(Period::Day)`, also grouped by a field.
   `AggregateQuery::time` selects periods, `series` reads one key over time, and rows have a
   `period_start`. In the CLI: `--sum 'volume=Transfer.value per day'`, and

@@ -364,3 +364,23 @@ pub struct SyncStatus {
     /// [`Builder::ws`](crate::Builder)); otherwise the RPC is polled.
     pub subscribed: bool,
 }
+
+/// A decoded value as JSON. Integers become strings: JSON readers round numbers above 2^53.
+/// For the command-line tool; not part of the stable API.
+#[doc(hidden)]
+pub fn value_json(v: &DynSolValue) -> serde_json::Value {
+    use DynSolValue as V;
+    use serde_json::json;
+    let hex = |b: &[u8]| json!(alloy_primitives::hex::encode_prefixed(b));
+    match v {
+        V::Bool(b) => json!(b),
+        V::Array(a) | V::FixedArray(a) | V::Tuple(a) => a.iter().map(value_json).collect(),
+        V::Address(a) => json!(a.to_string()),
+        V::Uint(u, _) => json!(u.to_string()),
+        V::Int(i, _) => json!(i.to_string()),
+        V::String(s) => json!(s),
+        V::FixedBytes(w, n) => hex(&w[..*n]),
+        V::Bytes(b) => hex(b),
+        V::Function(f) => json!(f.to_string()),
+    }
+}

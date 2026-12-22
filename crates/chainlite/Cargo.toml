@@ -17,6 +17,8 @@ default = []
 verify = ["dep:alloy-consensus"]
 # Learn about new blocks from a WebSocket `eth_subscribe("newHeads")` instead of polling.
 ws = ["dep:tokio-tungstenite", "dep:futures-util"]
+# Export query results and aggregates to Parquet files.
+parquet = ["dep:parquet"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -39,6 +41,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio-tungstenite = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
 alloy-consensus = { version = "1.5", optional = true, default-features = false, features = ["std"] }
 
 [dev-dependencies]

@@ -74,6 +74,7 @@ No RPC at hand? `cargo run --example offline_demo` runs everything against an in
   hour or day, kept up to date during sync and undone on reorgs — see [Balances and aggregates](#balances-and-aggregates).
 - **Robust RPC handling**: adaptive `eth_getLogs` ranges (halve on "too many results", grow on
   success), exponential backoff on HTTP 429 / 5xx / network errors.
+- **Export** to [Parquet](#export-to-parquet), CSV and JSON.
 - **Read-only mode** for scripts and test fixtures: `ChainLite::open_readonly("fixture.db")`.
 - **`MockChain`** — an in-memory chain with reorgs and fault injection to test your own code.
 
@@ -114,6 +115,35 @@ db.events("Transfer").for_each(|ev| {
     Ok::<_, Box<dyn std::error::Error>>(())
 })?;
 ```
+
+## Export to Parquet
+
+For DuckDB, pandas, Polars, Spark and the like, with the `parquet` feature
+(`chainlite = { version = "0.5", features = ["parquet"] }`) or the CLI:
+
+```rust
+let n = db.events("Transfer").blocks(21_000_000..)
+    .write_parquet(std::fs::File::create("transfers.parquet")?)?;
+
+let volume = db.aggregate("volume");
+volume.write_parquet(&volume.all()?, std::fs::File::create("volume.parquet")?)?;
+```
+
+```sql
+-- DuckDB
+SET timezone = 'UTC';   -- otherwise days are those of your time zone
+SELECT date_trunc('day', "timestamp") AS day, count(*), sum(value::HUGEINT) / 1e6 AS usdc
+FROM 'transfers.parquet' GROUP BY day ORDER BY day;
+```
+
+- Columns: `event`, `block`, `timestamp`, `log_index`, `tx_hash`, `contract`, then the fields.
+  `timestamp` is empty for events whose block time is not known.
+- Integers above 64 bits (`uint256`) are decimal text, so nothing is lost: no Parquet type
+  that these tools read holds them. Cast them where needed: `value::HUGEINT` in DuckDB (up to
+  1.7 · 10³⁸), `df["value"].map(int)` in pandas.
+- Addresses, hashes and bytes are `0x…` text; arrays and tuples are JSON.
+- Any number of events: rows are written in groups, not collected first. A million generated
+  transfers took 2.4 s and 68 MB (227 MB as CSV).
 
 ## Balances and aggregates
 
@@ -224,6 +254,7 @@ chainlite sync  --db usdc.db --rpc $RPC --from-block 21000000 \
   --watch '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=event Transfer(address indexed from, address indexed to, uint256 value)'
 chainlite query --db usdc.db --event Transfer --where to=0x28C6… --limit 20 --csv
 chainlite query --db usdc.db --event Transfer --json > transfers.jsonl   # any size
+chainlite query --db usdc.db --event Transfer --parquet transfers.parquet
 chainlite stats --db usdc.db
 
 # balances and aggregates: kept during sync, read offline
@@ -235,7 +266,7 @@ chainlite aggregate --db usdc.db sent --top 10 --csv           # no name: lists 
 # per hour or day (UTC)
 chainlite sync --db usdc.db --rpc $RPC --watch '…' \
   --sum 'volume=Transfer.value per day' --sum 'sent_hourly=Transfer.value by from per hour'
-chainlite aggregate --db usdc.db volume --since 2026-12-01 --csv
+chainlite aggregate --db usdc.db volume --since 2026-12-01 --csv   # or --parquet FILE
 chainlite aggregate --db usdc.db sent_hourly --key 0x28C6…     # one address over time
 
 chainlite compact --db usdc.db     # stop `sync` first; shrinks the file in place
@@ -452,8 +483,8 @@ blocks or allow only a few requests per second. Use a provider with a key for lo
 - **v0.3** ✓ — changing the watch list of an existing file; typed events via `sol!`;
   new blocks over WebSocket (`ws` feature).
 - **v0.4** ✓ — balances, sums and counts kept during sync; lazy queries; streaming export.
-- **v0.5** — aggregates per hour or day (done, not released yet); Parquet export; `verify` on
-  OP Stack networks.
+- **v0.5** — aggregates per hour or day and Parquet export (done, not released yet); `verify`
+  on OP Stack networks.
 - Later — several networks per file.
 
 ## Development

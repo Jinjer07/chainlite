@@ -1,12 +1,12 @@
 //! `chainlite` — sync, query and inspect ChainLite databases from the shell.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chainlite::{
-    Address, Aggregate, AggregateRow, Bytes, ChainLite, CompactMode, DynSolValue, Event, Finality,
-    Notification, Period, Query,
+    Address, Aggregate, AggregateRow, ChainLite, CompactMode, DynSolValue, Event, Finality,
+    Notification, Period, Query, value_json,
 };
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -131,6 +131,10 @@ enum Cmd {
         /// Print CSV instead of text.
         #[arg(long)]
         csv: bool,
+        /// Write a Parquet file instead (for DuckDB, pandas, …), replacing it if it exists.
+        /// Sums are decimal text.
+        #[arg(long, value_name = "FILE", conflicts_with = "csv")]
+        parquet: Option<PathBuf>,
     },
     /// Query stored events (no network access).
     Query {
@@ -164,6 +168,10 @@ enum Cmd {
         /// Print one JSON object per line instead of text; integers are strings.
         #[arg(long, conflicts_with = "csv")]
         json: bool,
+        /// Write a Parquet file instead (for DuckDB, pandas, …), replacing it if it exists.
+        /// Integers above 64 bits are decimal text.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["csv", "json"])]
+        parquet: Option<PathBuf>,
     },
     /// Show counters of a database.
     Stats {
@@ -286,8 +294,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             newest,
             csv,
             json,
+            parquet,
         } => {
-            let db = ChainLite::open_readonly(db)?;
+            let path = db;
+            let db = ChainLite::open_readonly(&path)?;
             let mut q = match &event {
                 Some(name) => db.events(name),
                 None => db.all_events(),
@@ -305,6 +315,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             if newest {
                 q = q.newest_first();
+            }
+            if let Some(file) = parquet {
+                let n = write_file(&path, &file, |out| Ok(q.write_parquet(out)?))?;
+                eprintln!("{n} event(s)");
+                return Ok(());
             }
             let format = match (csv, json) {
                 (true, _) => Format::Csv(q.field_names()?),
@@ -354,8 +369,10 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             top,
             by_count,
             csv,
+            parquet,
         } => {
-            let db = ChainLite::open_readonly(db)?;
+            let path = db;
+            let db = ChainLite::open_readonly(&path)?;
             let Some(name) = name else {
                 for a in db.aggregates() {
                     println!("{}", a.name());
@@ -384,6 +401,11 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 (None, Some(n)) => q.top(n)?,
                 (None, None) => q.all()?,
             };
+            if let Some(file) = parquet {
+                write_file(&path, &file, |out| Ok(q.write_parquet(&rows, out)?))?;
+                eprintln!("{} row(s)", rows.len());
+                return Ok(());
+            }
             print_rows(&rows, q.key_type(), period, csv);
         }
         Cmd::Compact { db, quick } => {
@@ -680,20 +702,33 @@ fn event_json(ev: &Event) -> Value {
     })
 }
 
-/// Integers become strings: JSON readers round numbers above 2^53.
-fn value_json(v: &DynSolValue) -> Value {
-    use DynSolValue as V;
-    match v {
-        V::Bool(b) => json!(b),
-        V::Array(a) | V::FixedArray(a) | V::Tuple(a) => a.iter().map(value_json).collect(),
-        V::Address(a) => json!(a.to_string()),
-        V::Uint(u, _) => json!(u.to_string()),
-        V::Int(i, _) => json!(i.to_string()),
-        V::String(s) => json!(s),
-        V::FixedBytes(w, n) => json!(Bytes::copy_from_slice(&w[..*n]).to_string()),
-        V::Bytes(b) => json!(Bytes::copy_from_slice(b).to_string()),
-        V::Function(f) => json!(f.to_string()),
+/// Creates `file` with what `write` puts into it, from the database `db`. The file gets its
+/// name once it is complete: a failure leaves nothing behind, and an existing file as it was.
+fn write_file<T>(
+    db: &Path,
+    file: &Path,
+    write: impl FnOnce(std::io::BufWriter<std::fs::File>) -> Result<T, Box<dyn std::error::Error>>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    if file
+        .canonicalize()
+        .is_ok_and(|f| Some(f) == db.canonicalize().ok())
+    {
+        return Err("the output file is the database itself".into());
     }
+    let context = |e: std::io::Error| format!("cannot write {}: {e}", file.display());
+    let name = file.file_name().ok_or("the output is not a file name")?;
+    let mut part = name.to_os_string();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = file.with_file_name(part);
+    let out = std::fs::File::create_new(&part).map_err(context)?;
+    let result = write(std::io::BufWriter::new(out)).and_then(|n| {
+        std::fs::rename(&part, file).map_err(context)?;
+        Ok(n)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 /// A CSV cell: plain text for single values, JSON for arrays and tuples.
