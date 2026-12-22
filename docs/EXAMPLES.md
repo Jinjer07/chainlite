@@ -1,10 +1,10 @@
 # Examples
 
-Copy, paste, change the address. The commands use USDC on Ethereum; `erc20` works for any token,
-`erc721` for NFT collections, and [the guide](GUIDE.md#cli) shows how to watch any other event.
+[Install the program](../README.md#command-line), then copy, paste, change the address. The
+commands use USDC on Ethereum; `erc20` works for any token, `erc721` for NFT collections, and
+[the guide](GUIDE.md#cli) shows how to watch any other event.
 
 ```sh
-cargo install chainlite-cli --locked
 export CHAINLITE_RPC=https://ethereum-rpc.publicnode.com
 export USDC=0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
 ```

@@ -4,6 +4,9 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- Programs to download for macOS, Linux and Windows with every release; no Rust needed.
+
 ## [0.5.4] — 2026-12-23
 
 ### Fixed

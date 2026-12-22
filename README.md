@@ -12,9 +12,22 @@ no server. Use it from the command line or inside a Rust app.
 
 ## Command line
 
-```sh
-cargo install chainlite-cli --locked
+Download the program for your system. On macOS or Linux, in a terminal:
 
+```sh
+# Mac with Apple silicon; Intel Mac: x86_64-apple-darwin
+# Linux: x86_64-unknown-linux-musl or aarch64-unknown-linux-musl
+P=chainlite-aarch64-apple-darwin
+curl -L https://github.com/Jinjer07/chainlite/releases/latest/download/$P.tar.gz | tar xz
+sudo install -d /usr/local/bin && sudo install $P/chainlite /usr/local/bin/
+```
+
+On Windows unpack
+[this archive](https://github.com/Jinjer07/chainlite/releases/latest/download/chainlite-x86_64-pc-windows-msvc.zip)
+and run `chainlite.exe` in a terminal. With Rust installed, on any system:
+`cargo install chainlite-cli --locked`.
+
+```sh
 export CHAINLITE_DB=usdc.db CHAINLITE_RPC=https://ethereum-rpc.publicnode.com
 
 # the last hour of USDC on Ethereum, about 30,000 events

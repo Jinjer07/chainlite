@@ -1,0 +1,103 @@
+name: Binaries
+
+# Builds the command-line tool for a published release and attaches it. For a release that
+# exists already: `gh workflow run binaries.yml -f tag=v0.5.4`.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the release
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.event.release.tag_name }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          # musl: one static file for every distribution.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.event.release.tag_name }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # No Visual C++ runtime to install.
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p chainlite-cli --target "$TARGET"
+      - name: Pack
+        run: |
+          name="chainlite-$TARGET"
+          mkdir -p "$name" dist
+          cp README.md LICENSE-APACHE LICENSE-MIT "$name/"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/chainlite.exe" "$name/"
+            7z a "dist/$name.zip" "$name"
+          else
+            cp "target/$TARGET/release/chainlite" "$name/"
+            tar czf "dist/$name.tar.gz" "$name"
+          fi
+      - name: Run what was packed
+        run: |
+          mkdir try && cd try
+          if [ "$RUNNER_OS" = Windows ]; then 7z x ../dist/*.zip; else tar xzf ../dist/*.tar.gz; fi
+          cd "chainlite-$TARGET"
+          test "$(./chainlite --version | tr -d '\r')" = "chainlite-cli ${TAG#v}"
+          ./chainlite completions bash > /dev/null
+      # A public node may be down or refuse: look here, but do not fail the release.
+      - name: Reach a node over TLS
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          cd "try/chainlite-$TARGET"
+          ./chainlite sync --db t.db --rpc https://ethereum-rpc.publicnode.com --once \
+            --watch 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=erc20
+          ./chainlite stats --db t.db
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  attach:
+    needs: build # all of them, or none
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: |
+          cd dist
+          sha256sum chainlite-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" --clobber --repo "$GITHUB_REPOSITORY" -- *
+        env:
+          GH_TOKEN: ${{ github.token }}
