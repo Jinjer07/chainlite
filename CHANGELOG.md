@@ -4,6 +4,8 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-23
+
 ### Fixed
 - Killed in the instant it created its file, ChainLite could, rarely, leave one behind that it
   refused to open ("magic number mismatch"). A new file now gets its name only once it is
@@ -262,7 +264,8 @@ First public pre-release. The API and the file format may still change before 0.
   with a stop and restart in the middle: no gaps, no duplicates.
 - Following the head, online compaction (99 → 80 MiB on disk, sync held 0.86 s).
 
-[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/Jinjer07/chainlite/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/Jinjer07/chainlite/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Jinjer07/chainlite/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/Jinjer07/chainlite/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Jinjer07/chainlite/compare/v0.5.0...v0.5.1
