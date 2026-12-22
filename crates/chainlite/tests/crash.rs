@@ -168,7 +168,7 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
         .unwrap_or(40);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("crash.db");
-    let ready = dir.path().join("crash.db.ready");
+    let fresh = dir.path().join("fresh.db");
     let mut rng = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -183,9 +183,17 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
             rng >> 8 & 31,
             Duration::from_micros((rng >> 16 & 0x3ffff) >> (rng >> 40 & 7)),
         );
+        // Also cover the creation of the file, which takes a few milliseconds.
+        let (path, delay) = if round % 4 == 0 {
+            std::fs::remove_file(&fresh).ok();
+            (&fresh, delay / 32)
+        } else {
+            (&path, delay)
+        };
+        let ready = path.with_extension("db.ready");
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child", "--nocapture"])
-            .env("CRASH_CHILD_DB", &path)
+            .env("CRASH_CHILD_DB", path)
             .env("CRASH_CHILD_SEED", seed.to_string())
             .env("CRASH_CHILD_ROUND", round.to_string())
             .stdout(Stdio::null())
@@ -206,7 +214,7 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
         child.wait().unwrap();
         std::fs::remove_file(&ready).unwrap();
 
-        match ChainLite::open_readonly(&path) {
+        match ChainLite::open_readonly(path) {
             Ok(db) => {
                 check(&db, &context);
                 let s = db.stats().unwrap();

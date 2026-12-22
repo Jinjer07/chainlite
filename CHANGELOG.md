@@ -21,6 +21,10 @@ All notable changes are documented here. The project follows [Semantic Versionin
 - `Builder::start` no longer blocks the async runtime while it deletes unwatched events or
   computes aggregates.
 
+### Fixed
+- A process killed in the first milliseconds, while the file was being created, left a file
+  that could not be opened again. Such a file, which holds no data yet, is now started over.
+
 ## [0.4.0] — 2026-12-21
 
 ### Added

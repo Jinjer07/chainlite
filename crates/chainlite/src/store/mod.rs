@@ -17,12 +17,17 @@ mod scan;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use alloy_primitives::{Address, B256};
 use parking_lot::{RwLock, RwLockReadGuard};
-use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::backends::FileBackend;
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
+    TableDefinition,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -241,6 +246,43 @@ pub(crate) struct Store {
     pub gate: Arc<tokio::sync::RwLock<()>>,
 }
 
+/// Empties a file whose creation was cut short, so that it can be created again; `false` if
+/// it is anything else. redb fills in a new file and writes its signature last; if the process
+/// dies in between, redb refuses the file from then on, although nothing was stored yet.
+fn discard_unfinished(path: &Path) -> bool {
+    const HEADER: usize = 4096;
+    /// New files are far smaller.
+    const MAX_LEN: u64 = 16 << 20;
+    let empty = || -> Option<()> {
+        let file = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        let file = FileBackend::new(file);
+        // Every open redb file is locked in this range: nobody is using or creating this one.
+        let range = (Bound::Unbounded, Bound::Excluded(HEADER as u64));
+        if !file.try_lock_range(range.0, range.1).ok()? {
+            return None;
+        }
+        let len = file.len().ok().filter(|l| *l <= MAX_LEN)?;
+        let mut data = vec![0; usize::try_from(len).ok()?];
+        file.read(0, &mut data).ok()?;
+        let zero = |b: &[u8]| b.iter().all(|x| *x == 0);
+        let unfinished = data.len() > HEADER && zero(&data[..9]) && zero(&data[HEADER..]);
+        if unfinished {
+            file.set_len(0).ok()?;
+        }
+        file.close().ok()?;
+        unfinished.then_some(())
+    };
+    let done = empty().is_some();
+    if done {
+        warn!(path = %path.display(), "the file was never finished being created; starting it again");
+    }
+    done
+}
+
 /// Starts a write whose commit also records which pages are free. Without that, opening the
 /// file after a crash reads all of it: seconds per gigabyte.
 fn begin_write(db: &Database) -> Result<redb::WriteTransaction> {
@@ -263,9 +305,12 @@ impl Store {
     /// `cache_size`: memory redb may use for pages of the file.
     pub fn open(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let db = Database::builder()
-            .set_cache_size(cache_size)
-            .create(&path)?;
+        let create = || Database::builder().set_cache_size(cache_size).create(&path);
+        let db = match create() {
+            Ok(db) => db,
+            Err(_) if discard_unfinished(&path) => create()?,
+            Err(e) => return Err(e.into()),
+        };
         let txn = begin_write(&db)?;
         {
             txn.open_table(META)?;
@@ -1321,6 +1366,31 @@ mod tests {
             .insert(meta_key::VERSION, u64_bytes(version).as_slice())
             .unwrap();
         txn.commit().unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_new_file_is_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.db");
+        drop(Database::create(&path).unwrap());
+        let full = std::fs::read(&path).unwrap();
+        // As redb leaves it before writing the signature: with and without the header.
+        for header in [320, 0] {
+            let mut data = vec![0; full.len()];
+            data[9..header.max(9)].copy_from_slice(&full[9..header.max(9)]);
+            std::fs::write(&path, &data).unwrap();
+            assert!(Database::create(&path).is_err());
+            let store = Store::open(&path, DEFAULT_CACHE_SIZE).unwrap();
+            assert!(store.meta().unwrap().is_none());
+        }
+        // Anything with content is left alone.
+        let mut foreign = vec![0; 100_000];
+        foreign[50_000] = 1;
+        for data in [foreign, b"some notes".to_vec(), vec![0; 10]] {
+            std::fs::write(&path, &data).unwrap();
+            assert!(Store::open(&path, DEFAULT_CACHE_SIZE).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+        }
     }
 
     #[test]
