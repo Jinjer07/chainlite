@@ -282,7 +282,32 @@ pub(crate) struct Store {
     pub stop: AtomicBool,
 }
 
-/// Empties a file whose creation was cut short, so that it can be created again; `false` if
+/// Creates an empty database at `path` in one step: under a temporary name next to it, renamed
+/// once it is complete. If the process is killed meanwhile, `path` does not exist, whatever
+/// state the unfinished file is in. That can be more than redb wrote: on macOS a new file was
+/// seen with bytes in its first block that no write had put there, so it could not be told
+/// from somebody else's file.
+///
+/// Never replaces a file. If this fails, redb creates the file in place, or says why not.
+fn create_whole(path: &Path) -> Option<()> {
+    let dir = match path.parent()? {
+        p if p.as_os_str().is_empty() => Path::new("."),
+        p => p,
+    };
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(path.file_name()?);
+    prefix.push(".");
+    let mut new = tempfile::Builder::new();
+    new.prefix(&prefix).suffix(".new");
+    // As for any new file; the default is a private one.
+    #[cfg(unix)]
+    new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let new = new.tempfile_in(dir).ok()?.into_temp_path();
+    drop(Database::create(&new).ok()?);
+    new.persist_noclobber(path).ok()
+}
+
+/// Empties a file whose creation was cut short (by a version that created it in place), so that it can be created again; `false` if
 /// it is anything else. redb fills in a new file and writes its signature last; if the process
 /// dies in between, redb refuses the file from then on, although nothing was stored yet.
 fn discard_unfinished(path: &Path) -> bool {
@@ -342,6 +367,9 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, cache_size: usize) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let create = || Database::builder().set_cache_size(cache_size).create(&path);
+        if !path.exists() {
+            let _ = create_whole(&path);
+        }
         let db = match create() {
             Ok(db) => db,
             Err(redb::DatabaseError::DatabaseAlreadyOpen) => return Err(Error::InUse),
@@ -1708,6 +1736,42 @@ mod tests {
             .insert(meta_key::VERSION, u64_bytes(version).as_slice())
             .unwrap();
         txn.commit().unwrap();
+    }
+
+    #[test]
+    fn a_new_file_appears_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.db");
+        let names = || -> Vec<_> {
+            let files = std::fs::read_dir(dir.path()).unwrap();
+            files.map(|f| f.unwrap().file_name()).collect()
+        };
+        assert_eq!(create_whole(&path), Some(()));
+        assert_eq!(names(), ["n.db"]);
+        drop(Database::open(&path).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode();
+            let other = dir.path().join("other");
+            std::fs::write(&other, "").unwrap();
+            assert_eq!(mode(&path), mode(&other));
+            std::fs::remove_file(other).unwrap();
+        }
+
+        // Another process was faster: its file stays.
+        std::fs::write(&path, "theirs").unwrap();
+        assert_eq!(create_whole(&path), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(), ["n.db"]);
+        std::fs::remove_file(&path).unwrap();
+
+        // An empty file is filled in place, and a missing folder is reported.
+        std::fs::write(&path, "").unwrap();
+        drop(Store::open(&path, DEFAULT_CACHE_SIZE).unwrap());
+        assert_eq!(names(), ["n.db"]);
+        let nowhere = dir.path().join("no/such/n.db");
+        assert!(Store::open(&nowhere, DEFAULT_CACHE_SIZE).is_err());
     }
 
     #[test]

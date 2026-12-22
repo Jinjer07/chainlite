@@ -4,6 +4,11 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Fixed
+- Killed in the instant it created its file, ChainLite could, rarely, leave one behind that it
+  refused to open ("magic number mismatch"). A new file now gets its name only once it is
+  complete. If you have such a file, delete it: nothing was stored in it yet.
+
 ## [0.5.3] — 2026-12-22
 
 ### Fixed

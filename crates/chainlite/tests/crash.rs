@@ -235,7 +235,7 @@ async fn killed_at_any_moment_the_file_stays_consistent() {
                 unfinished += u64::from(s.next_block <= 60 + 3 * round.min(GROWTH));
                 loading += u64::from(!s.backfill.is_empty());
             }
-            // Killed before the new file was set up.
+            // Killed before the new file was there or set up.
             Err(Error::Config(_)) => unfinished += 1,
             Err(e) => {
                 // For looking into it.
