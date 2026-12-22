@@ -248,19 +248,33 @@ A type whose `indexed` flags differ from what the file stores is refused with
 ## CLI
 
 ```sh
-cargo install --path crates/chainlite-cli
+cargo install chainlite-cli --locked
 
-chainlite sync  --db usdc.db --rpc $RPC --from-block 21000000 \
-  --watch '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=event Transfer(address indexed from, address indexed to, uint256 value)'
-chainlite query --db usdc.db --event Transfer --where to=0x28C6… --limit 20 --csv
-chainlite query --db usdc.db --event Transfer --json > transfers.jsonl   # any size
-chainlite query --db usdc.db --event Transfer --parquet transfers.parquet
-chainlite stats --db usdc.db
+export CHAINLITE_RPC=https://…      # instead of --rpc: keeps a key out of the shell history
+export CHAINLITE_DB=usdc.db         # instead of --db
 
+chainlite sync --watch 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48=erc20 --from-block 21000000
+chainlite sync                      # next time: goes on with what the file watches
+chainlite stats                     # what is in the file, and how far it is synced
+
+chainlite query --event Transfer --where to=0x28C6… --limit 20 --csv
+chainlite query --since 24h --newest                    # or 2026-12-22, 2026-12-22T15:00
+chainlite query --event Transfer --json > transfers.jsonl            # any size
+chainlite query --event Transfer --parquet transfers.parquet
+
+chainlite completions zsh > ~/.zfunc/_chainlite         # also bash, fish, powershell
+```
+
+`--watch` takes `erc20`, `erc721`, one of their events (`erc20.Transfer`), or any declaration:
+`'0x…=event Transfer(address indexed from, address indexed to, uint256 value)'`. With `--watch`
+the command line is the whole configuration; without it, the file's own is used, and
+`--balances`, `--sum` and `--count` add to it. `--quiet` prints no events.
+
+```sh
 # balances and aggregates: kept during sync, read offline
 chainlite sync --db usdc.db --rpc $RPC --watch '…' \
   --balances Transfer --sum 'sent=Transfer.value by from' --count 'transfers=Transfer'
-chainlite balances  --db usdc.db --token 0xA0b8… --top 20      # or --holder 0x… [--at-block N]
+chainlite balances  --db usdc.db --token 0xA0b8… --top 20 --decimals 6   # or --holder 0x…
 chainlite aggregate --db usdc.db sent --top 10 --csv           # no name: lists aggregates
 
 # per hour or day (UTC)
@@ -290,6 +304,9 @@ let db = ChainLite::open("tokens.db")
     .await?;
 db.wait_backfilled().await?;                       // optional: until the history is in
 ```
+
+To change nothing, or only add, `.resume()` takes over what the file already watches and
+aggregates: `ChainLite::open("tokens.db").rpc(url).resume().start()`.
 
 `stats().backfill` shows the progress, and it survives restarts. Until it is done, queries
 for the new contracts miss their older events. Reorgs are handled as usual: history is only
@@ -478,6 +495,8 @@ blocks or allow only a few requests per second. Use a provider with a key for lo
 - One network per file.
 - Reorgs deeper than the stored history (128 recent blocks) stop the sync with
   `Error::DeepReorg`; use `Finality::Confirmations` or `Finalized` on chains where that matters.
+- One process at a time can use a file: stop the sync to query it from the CLI, or query from
+  the program that syncs.
 - No WASM.
 
 ## Roadmap

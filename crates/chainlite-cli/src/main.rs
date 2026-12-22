@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chainlite::{
-    Address, Aggregate, AggregateRow, ChainLite, CompactMode, DynSolValue, Event, Finality,
+    Address, Aggregate, AggregateRow, B256, ChainLite, CompactMode, DynSolValue, Event, Finality,
     Notification, Period, Query, value_json,
 };
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -23,15 +23,19 @@ enum Cmd {
     /// Sync events into a database file and print new ones (runs until Ctrl-C).
     Sync {
         /// Database file.
-        #[arg(long)]
+        #[arg(long, env = "CHAINLITE_DB")]
         db: PathBuf,
-        /// RPC URL; repeat for fallbacks.
-        #[arg(long, required = true)]
+        /// RPC URL; repeat for fallbacks. The variable keeps a URL with a key out of the shell
+        /// history.
+        #[arg(long, required = true, env = "CHAINLITE_RPC", hide_env_values = true)]
         rpc: Vec<String>,
-        /// `ADDRESS=SIGNATURE`, e.g.
+        /// `ADDRESS=EVENTS`: `0xA0b8…eB48=erc20` for the events of a token (also `erc721`, or
+        /// one of them: `erc20.Transfer`), or a declaration:
         /// `0xA0b8…eB48=event Transfer(address indexed from, address indexed to, uint256 value)`.
         /// Repeatable.
-        #[arg(long, required = true)]
+        ///
+        /// Without it, an existing file goes on with everything it watches and aggregates.
+        #[arg(long)]
         watch: Vec<String>,
         /// First block for a new database (default: current head).
         #[arg(long)]
@@ -42,6 +46,9 @@ enum Cmd {
         /// Exit once caught up instead of following the head.
         #[arg(long)]
         once: bool,
+        /// Do not print the events.
+        #[arg(long, short)]
+        quiet: bool,
         /// Compact the file in the background at this interval, without stopping the sync,
         /// e.g. `30m`, `6h`, `1d`. Off by default.
         #[arg(long, value_parser = parse_interval)]
@@ -76,14 +83,14 @@ enum Cmd {
         /// also with `per hour` or `per day`. Repeatable.
         ///
         /// Aggregates are part of the configuration: one added to an existing file is
-        /// computed from its events, one left out is deleted.
+        /// computed from its events, one left out is deleted (unless `--watch` is left out too).
         #[arg(long)]
         count: Vec<String>,
     },
     /// Token balances kept with `sync --balances` (no network access).
     Balances {
         /// Database file.
-        #[arg(long)]
+        #[arg(long, env = "CHAINLITE_DB")]
         db: PathBuf,
         /// Token contract.
         #[arg(long)]
@@ -97,11 +104,14 @@ enum Cmd {
         /// With `--holder`: the balance at the end of this block instead of now.
         #[arg(long, requires = "holder")]
         at_block: Option<u64>,
+        /// Decimals of the token: with 6, 1500000 is printed as 1.5.
+        #[arg(long, default_value_t = 0)]
+        decimals: u8,
     },
     /// Rows of an aggregate kept with `sync --sum` or `--count` (no network access).
     Aggregate {
         /// Database file.
-        #[arg(long)]
+        #[arg(long, env = "CHAINLITE_DB")]
         db: PathBuf,
         /// Aggregate name; lists the aggregates if omitted.
         name: Option<String>,
@@ -131,6 +141,9 @@ enum Cmd {
         /// Print CSV instead of text.
         #[arg(long)]
         csv: bool,
+        /// Decimals of the token: with 6, a sum of 1500000 is printed as 1.5.
+        #[arg(long, default_value_t = 0, conflicts_with = "parquet")]
+        decimals: u8,
         /// Write a Parquet file instead (for DuckDB, pandas, …), replacing it if it exists.
         /// Sums are decimal text.
         #[arg(long, value_name = "FILE", conflicts_with = "csv")]
@@ -139,7 +152,7 @@ enum Cmd {
     /// Query stored events (no network access).
     Query {
         /// Database file.
-        #[arg(long)]
+        #[arg(long, env = "CHAINLITE_DB")]
         db: PathBuf,
         /// Event name; all events if omitted.
         #[arg(long)]
@@ -156,6 +169,13 @@ enum Cmd {
         /// Last block (inclusive).
         #[arg(long)]
         to: Option<u64>,
+        /// Only events from this time on: `24h` or `7d` ago, `2026-12-22`, `2026-12-22T15:00`
+        /// (UTC) or Unix seconds.
+        #[arg(long, value_parser = parse_time, conflicts_with = "from")]
+        since: Option<u64>,
+        /// Only events before this time, written like `--since`.
+        #[arg(long, value_parser = parse_time, conflicts_with = "to")]
+        until: Option<u64>,
         /// Maximum number of events.
         #[arg(long)]
         limit: Option<usize>,
@@ -173,16 +193,22 @@ enum Cmd {
         #[arg(long, value_name = "FILE", conflicts_with_all = ["csv", "json"])]
         parquet: Option<PathBuf>,
     },
-    /// Show counters of a database.
+    /// Print a completion script for a shell, e.g.
+    /// `chainlite completions zsh > ~/.zfunc/_chainlite`.
+    Completions {
+        /// Shell to complete commands in.
+        shell: clap_complete::Shell,
+    },
+    /// Show what a database holds and how far it is synced.
     Stats {
         /// Database file.
-        #[arg(long)]
+        #[arg(long, env = "CHAINLITE_DB")]
         db: PathBuf,
     },
     /// Shrink a database file in place. Stop `chainlite sync` on it first.
     Compact {
         /// Database file.
-        #[arg(long)]
+        #[arg(long, env = "CHAINLITE_DB")]
         db: PathBuf,
         /// Faster, less thorough: only truncate free space at the end of the file.
         #[arg(long)]
@@ -201,6 +227,8 @@ async fn main() -> ExitCode {
         .init();
     match run(Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader has seen enough, e.g. `| head`.
+        Err(e) if is_broken_pipe(&*e) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -217,6 +245,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             from_block,
             finality,
             once,
+            quiet,
             compact_every,
             verify_rpc,
             ws,
@@ -226,17 +255,31 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             sum,
             count,
         } => {
-            let mut b = ChainLite::open(db).finality(parse_finality(&finality)?);
+            for url in rpc.iter().chain(&verify_rpc) {
+                check_url(url, ["http://", "https://"])?;
+            }
+            for url in &ws {
+                check_url(url, ["ws://", "wss://"])?;
+            }
+            let mut b = ChainLite::open(&db).finality(parse_finality(&finality)?);
+            if watch.is_empty() {
+                if !db.exists() {
+                    return Err(format!(
+                        "{} does not exist yet; say what to watch, e.g. --watch 0xA0b8…eB48=erc20",
+                        db.display()
+                    )
+                    .into());
+                }
+                b = b.resume();
+            }
             for url in rpc {
                 b = b.rpc(url);
             }
             for w in watch {
-                let (addr, sig) = w
-                    .split_once('=')
-                    .ok_or("--watch expects ADDRESS=SIGNATURE")?;
+                let (address, events) = parse_watch(&w)?;
                 b = match new_from {
-                    Some(n) => b.watch_from(addr.trim().parse()?, [sig.trim()], n),
-                    None => b.watch(addr.trim().parse()?, [sig.trim()]),
+                    Some(n) => b.watch_from(address, events, n),
+                    None => b.watch(address, events),
                 };
             }
             if drop_unwatched {
@@ -266,22 +309,44 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let db = b.start().await?;
             let mut sub = db.subscribe_all();
             if once {
-                let st = db.wait_synced().await?;
-                db.wait_backfilled().await?;
+                let synced = async {
+                    let st = db.wait_synced().await?;
+                    db.wait_backfilled().await?;
+                    Ok::<_, chainlite::Error>(st)
+                };
+                let progress = async {
+                    show_progress(&db).await;
+                    std::future::pending().await
+                };
+                let st = tokio::select! {
+                    st = synced => st?,
+                    never = progress => never,
+                };
                 println!("synced up to block {}", st.next_block.saturating_sub(1));
                 return Ok(());
             }
-            loop {
-                tokio::select! {
-                    n = sub.next() => match n {
-                        Some(Notification::New(ev)) => println!("+ {ev}"),
-                        Some(Notification::Reverted(ev)) => println!("- {ev}"),
-                        None => break,
-                    },
-                    _ = tokio::signal::ctrl_c() => break,
+            let mut out = std::io::stdout();
+            let print = async {
+                while let Some(n) = sub.next().await {
+                    match n {
+                        _ if quiet => {}
+                        Notification::New(ev) => writeln!(out, "+ {ev}")?,
+                        Notification::Reverted(ev) => writeln!(out, "- {ev}")?,
+                    }
                 }
-            }
+                Ok(())
+            };
+            let progress = async {
+                show_progress(&db).await;
+                std::future::pending().await
+            };
+            let result: std::io::Result<()> = tokio::select! {
+                r = print => r,
+                never = progress => never,
+                _ = tokio::signal::ctrl_c() => Ok(()),
+            };
             db.shutdown().await;
+            result?;
         }
         Cmd::Query {
             db,
@@ -290,6 +355,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             contract,
             from,
             to,
+            since,
+            until,
             limit,
             newest,
             csv,
@@ -302,14 +369,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 Some(name) => db.events(name),
                 None => db.all_events(),
             };
+            if let Some(name) = &event {
+                check_event(&db, name)?;
+            }
+            let fields = q.fields()?;
             for f in &filters {
                 let (field, value) = f.split_once('=').ok_or("--where expects FIELD=VALUE")?;
+                check_filter(&fields, field.trim(), value.trim())?;
                 q = q.where_eq(field.trim(), value.trim());
             }
             if let Some(c) = contract {
                 q = q.contract(c);
             }
-            q = q.blocks(from.unwrap_or(0)..=to.unwrap_or(u64::MAX));
+            let from = match since {
+                Some(t) => first_block_since(&db, t)?,
+                None => from.unwrap_or(0),
+            };
+            q = match until {
+                Some(t) => q.blocks(from..first_block_since(&db, t)?),
+                None => q.blocks(from..=to.unwrap_or(u64::MAX)),
+            };
             if let Some(n) = limit {
                 q = q.limit(n);
             }
@@ -327,15 +406,9 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 _ => Format::Text,
             };
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-            match write_events(q, &format, &mut out) {
-                Ok(n) => {
-                    if matches!(format, Format::Text) {
-                        eprintln!("{n} event(s)");
-                    }
-                }
-                // The reader has seen enough, e.g. `| head`.
-                Err(e) if is_broken_pipe(&*e) => {}
-                Err(e) => return Err(e),
+            let n = write_events(q, &format, &mut out)?;
+            if matches!(format, Format::Text) {
+                eprintln!("{n} event(s)");
             }
         }
         Cmd::Balances {
@@ -344,19 +417,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             holder,
             top,
             at_block,
+            decimals,
         } => {
             let db = ChainLite::open_readonly(db)?;
+            if !db.aggregates().iter().any(|a| a.name() == "balances") {
+                return Err("this file keeps no balances; add them with \
+                            `chainlite sync --balances Transfer`"
+                    .into());
+            }
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
             match holder {
-                Some(h) => match at_block {
-                    Some(b) => println!("{}", db.balance_at(token, h, b)?),
-                    None => println!("{}", db.balance(token, h)?),
-                },
+                Some(h) => {
+                    let balance = match at_block {
+                        Some(b) => db.balance_at(token, h, b)?,
+                        None => db.balance(token, h)?,
+                    };
+                    writeln!(out, "{}", scaled(balance, decimals))?;
+                }
                 None => {
                     for r in db.aggregate("balances").contract(token).top(top)? {
-                        println!("{} {}", r.key_address(), r.sum);
+                        writeln!(out, "{} {}", r.key_address(), scaled(r.sum, decimals))?;
                     }
                 }
             }
+            out.flush()?;
         }
         Cmd::Aggregate {
             db,
@@ -369,16 +453,22 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             top,
             by_count,
             csv,
+            decimals,
             parquet,
         } => {
             let path = db;
             let db = ChainLite::open_readonly(&path)?;
             let Some(name) = name else {
                 for a in db.aggregates() {
-                    println!("{}", a.name());
+                    writeln!(std::io::stdout(), "{}", a.name())?;
                 }
                 return Ok(());
             };
+            if !db.aggregates().iter().any(|a| a.name() == name) {
+                let names = db.aggregates();
+                let names = names.iter().map(Aggregate::name);
+                return Err(unknown("aggregate", &name, names).into());
+            }
             let mut q = db.aggregate(&name);
             if let Some(c) = contract {
                 q = q.contract(c);
@@ -406,7 +496,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("{} row(s)", rows.len());
                 return Ok(());
             }
-            print_rows(&rows, q.key_type(), period, csv);
+            print_rows(&rows, q.key_type(), period, csv, decimals)?;
         }
         Cmd::Compact { db, quick } => {
             let mode = if quick {
@@ -425,10 +515,35 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 started.elapsed()
             );
         }
+        Cmd::Completions { shell } => {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "chainlite", &mut script);
+            std::io::stdout().write_all(&script)?;
+        }
         Cmd::Stats { db } => {
-            let s = ChainLite::open_readonly(db)?.stats()?;
+            let path = db;
+            let db = ChainLite::open_readonly(&path)?;
+            let s = db.stats()?;
             println!("chain id     {}", s.chain_id);
+            for (address, events) in db.watched() {
+                for e in events {
+                    println!("watching     {address} {e}");
+                }
+            }
             println!("events       {}", s.events);
+            let ends = [
+                ("first event ", db.all_events().first()?),
+                ("last event  ", db.all_events().newest_first().first()?),
+            ];
+            for (name, event) in ends {
+                if let Some(ev) = event {
+                    let time = ev.block_timestamp.map(format_time).unwrap_or_default();
+                    println!("{name} block {} {time}", ev.block_number);
+                }
+            }
+            if let Ok(m) = std::fs::metadata(&path) {
+                println!("file size    {:.1} MiB", m.len() as f64 / (1 << 20) as f64);
+            }
             println!("next block   {}", s.next_block);
             println!("head seen    {}", s.head);
             println!(
@@ -455,6 +570,190 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Refuses a URL without a scheme, which would fail only after many retries. Does not repeat
+/// the URL: it may hold a key.
+fn check_url(url: &str, schemes: [&str; 2]) -> Result<(), String> {
+    if schemes.iter().any(|s| url.starts_with(s)) {
+        return Ok(());
+    }
+    let [a, b] = schemes;
+    Err(format!("an RPC URL must start with {a} or {b}"))
+}
+
+const ERC20: [&str; 2] = [
+    "event Transfer(address indexed from, address indexed to, uint256 value)",
+    "event Approval(address indexed owner, address indexed spender, uint256 value)",
+];
+const ERC721: [&str; 3] = [
+    "event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)",
+    "event Approval(address indexed owner, address indexed approved, uint256 indexed tokenId)",
+    "event ApprovalForAll(address indexed owner, address indexed operator, bool approved)",
+];
+
+/// `ADDRESS=EVENTS`: a declaration, `erc20`, `erc721`, or one event of those: `erc20.Transfer`.
+fn parse_watch(spec: &str) -> Result<(Address, Vec<String>), String> {
+    let (address, events) = spec.split_once('=').ok_or_else(|| {
+        format!("--watch `{spec}`: say which events, e.g. `{spec}=erc20` for a token")
+    })?;
+    let (address, events) = (address.trim(), events.trim());
+    let address = address
+        .parse()
+        .map_err(|_| format!("--watch: `{address}` is not an address (0x and 40 hex digits)"))?;
+    if events.contains('(') {
+        return Ok((address, vec![events.to_string()]));
+    }
+    let (standard, name) = match events.split_once('.') {
+        Some((s, n)) => (s, Some(n)),
+        None => (events, None),
+    };
+    let all: &[&str] = match standard.to_ascii_lowercase().as_str() {
+        "erc20" => &ERC20,
+        "erc721" => &ERC721,
+        _ => {
+            return Err(format!(
+                "--watch: `{events}` is neither `erc20`, `erc721` nor a declaration such as \
+                 `event Transfer(address indexed from, address indexed to, uint256 value)`"
+            ));
+        }
+    };
+    let event_name = |e: &str| e["event ".len()..].split('(').next().map(str::to_string);
+    let events: Vec<String> = all
+        .iter()
+        .filter(|e| name.is_none() || event_name(e).as_deref() == name)
+        .map(|e| e.to_string())
+        .collect();
+    if events.is_empty() {
+        let names = all.iter().filter_map(|e| event_name(e));
+        return Err(unknown("event", name.unwrap_or_default(), names));
+    }
+    Ok((address, events))
+}
+
+/// "no event `transfer`; did you mean `Transfer`?"
+fn unknown(
+    what: &str,
+    name: &str,
+    known: impl IntoIterator<Item = impl std::fmt::Display>,
+) -> String {
+    let mut known: Vec<String> = known.into_iter().map(|k| k.to_string()).collect();
+    known.sort();
+    known.dedup();
+    match known.iter().find(|k| k.eq_ignore_ascii_case(name)) {
+        Some(k) => format!("no {what} `{name}`; did you mean `{k}`?"),
+        None if known.is_empty() => format!("no {what} `{name}`; there are none"),
+        None => format!("no {what} `{name}`; there is: {}", known.join(", ")),
+    }
+}
+
+fn check_event(db: &ChainLite, name: &str) -> Result<(), String> {
+    let events = db.watched().into_iter().flat_map(|(_, events)| events);
+    let names: Vec<String> = events
+        .filter_map(|e| Some(e.strip_prefix("event ")?.split('(').next()?.to_string()))
+        .collect();
+    if names.iter().any(|n| n == name) {
+        return Ok(());
+    }
+    Err(unknown("event", name, names))
+}
+
+/// Refuses a condition that cannot match because of a typo.
+fn check_filter(fields: &[(String, String)], field: &str, value: &str) -> Result<(), String> {
+    let Some((_, ty)) = fields.iter().find(|(n, _)| n == field) else {
+        return Err(unknown("field", field, fields.iter().map(|(n, _)| n)));
+    };
+    if ty == "address" && value.parse::<Address>().is_err() && value.parse::<B256>().is_err() {
+        return Err(format!(
+            "--where {field}: `{value}` is not an address (0x and 40 hex digits)"
+        ));
+    }
+    Ok(())
+}
+
+/// The first block at or after `time`, as far as the stored events tell: the number of the
+/// first block with an event not older than that, or one above every event.
+fn first_block_since(db: &ChainLite, time: u64) -> Result<u64, Box<dyn std::error::Error>> {
+    let (mut low, mut high) = (0, db.stats()?.next_block);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match db.all_events().blocks(mid..).first()? {
+            Some(ev) => {
+                let t = ev.block_timestamp.ok_or_else(|| {
+                    format!(
+                        "the time of block {} is not known; select blocks with --from and --to",
+                        ev.block_number
+                    )
+                })?;
+                if t >= time {
+                    high = mid;
+                } else {
+                    low = ev.block_number + 1;
+                }
+            }
+            None => high = mid,
+        }
+    }
+    Ok(low)
+}
+
+/// Reports on stderr how far the history is loaded, until the file has caught up.
+async fn show_progress(db: &ChainLite) {
+    let started = std::time::Instant::now();
+    let first = db.status().next_block;
+    let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
+    ticks.tick().await;
+    loop {
+        tokio::select! {
+            synced = db.wait_synced() => {
+                if let Ok(s) = synced {
+                    eprintln!("up to date at block {}", s.next_block.saturating_sub(1));
+                }
+                return;
+            }
+            _ = ticks.tick() => {}
+        }
+        let s = db.status();
+        if let Some(line) = progress(first, s.next_block, s.target, started.elapsed()) {
+            eprintln!("{line}");
+        }
+    }
+}
+
+/// `None` as long as there is nothing to tell.
+fn progress(first: u64, next: u64, target: u64, took: std::time::Duration) -> Option<String> {
+    let total = (target + 1).checked_sub(first).filter(|t| *t > 0)?;
+    let done = next.checked_sub(first).filter(|d| *d > 0)?.min(total);
+    let left = took.as_secs_f64() / done as f64 * (total - done) as f64;
+    let left = match left as u64 {
+        s @ 0..90 => format!("{s} s"),
+        s @ 90..5400 => format!("{} min", (s + 30) / 60),
+        s => format!("{:.1} h", s as f64 / 3600.0),
+    };
+    let percent = done as f64 * 100.0 / total as f64;
+    Some(format!(
+        "{percent:.1}% loaded, block {} of {target}, about {left} left",
+        next - 1
+    ))
+}
+
+/// An amount in units of `10^decimals`, exactly: `1500000` with 6 decimals is `1.5`.
+fn scaled(amount: impl ToString, decimals: u8) -> String {
+    let amount = amount.to_string();
+    if decimals == 0 {
+        return amount;
+    }
+    let (sign, digits) = match amount.strip_prefix('-') {
+        Some(d) => ("-", d),
+        None => ("", amount.as_str()),
+    };
+    let decimals = usize::from(decimals);
+    let digits = format!("{digits:0>width$}", width = decimals + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - decimals);
+    match fraction.trim_end_matches('0') {
+        "" => format!("{sign}{whole}"),
+        f => format!("{sign}{whole}.{f}"),
+    }
 }
 
 /// `NAME=EVENT.FIELD [by GROUP] [per PERIOD]` (sum) or `NAME=EVENT [by GROUP] [per PERIOD]`
@@ -497,13 +796,18 @@ fn parse_aggregate(spec: &str, sum: bool) -> Result<Aggregate, String> {
     })
 }
 
-/// `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM` (UTC) or Unix seconds.
+/// `24h` or `7d` ago, `YYYY-MM-DD`, `YYYY-MM-DDTHH:MM` (UTC) or Unix seconds.
 fn parse_time(s: &str) -> Result<u64, String> {
     let s = s.trim();
     let invalid =
-        || format!("invalid time `{s}`: use 2026-12-22, 2026-12-22T15:00 or Unix seconds");
+        || format!("invalid time `{s}`: use 24h, 7d, 2026-12-22, 2026-12-22T15:00 or Unix seconds");
     if let Ok(t) = s.parse() {
         return Ok(t);
+    }
+    if let Ok(ago) = parse_interval(s) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let now = now.map_err(|e| e.to_string())?;
+        return Ok(now.saturating_sub(ago).as_secs());
     }
     let digits = |s: &str, len: usize| -> Option<u64> {
         let all = s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
@@ -563,6 +867,14 @@ fn format_period(start: u64, period: Period) -> String {
     }
 }
 
+/// `2026-12-22T15:04:05Z`.
+fn format_time(t: u64) -> String {
+    let (y, m, d) = civil(t / 86_400);
+    let s = t % 86_400;
+    let (h, min, s) = (s / 3600, s / 60 % 60, s % 60);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
+}
+
 /// A group key, written according to its Solidity type (`None`: no group).
 fn format_key(r: &AggregateRow, ty: Option<&str>) -> String {
     match ty {
@@ -575,32 +887,43 @@ fn format_key(r: &AggregateRow, ty: Option<&str>) -> String {
     }
 }
 
-fn print_rows(rows: &[AggregateRow], key_type: Option<&str>, period: Option<Period>, csv: bool) {
+fn print_rows(
+    rows: &[AggregateRow],
+    key_type: Option<&str>,
+    period: Option<Period>,
+    csv: bool,
+    decimals: u8,
+) -> std::io::Result<()> {
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     // A `--count` aggregate: every sum is zero.
     let counts_only = rows.iter().all(|r| r.sum.is_zero());
     if csv {
         let period = if period.is_some() { "period," } else { "" };
-        println!("contract,{period}key,count,sum");
+        writeln!(out, "contract,{period}key,count,sum")?;
     }
     let sep = if csv { "," } else { " " };
     for r in rows {
         let start = r.period_start.zip(period);
         let start = start.map_or(String::new(), |(t, p)| format_period(t, p) + sep);
         let key = format_key(r, key_type);
+        let sum = scaled(r.sum, decimals);
         if csv {
-            println!("{},{start}{key},{},{}", r.contract, r.count, r.sum);
+            writeln!(out, "{},{start}{key},{},{sum}", r.contract, r.count)?;
         } else if counts_only {
-            println!("{} {start}{key} count={}", r.contract, r.count);
+            writeln!(out, "{} {start}{key} count={}", r.contract, r.count)?;
         } else {
-            println!(
-                "{} {start}{key} count={} sum={}",
-                r.contract, r.count, r.sum
-            );
+            writeln!(
+                out,
+                "{} {start}{key} count={} sum={sum}",
+                r.contract, r.count
+            )?;
         }
     }
+    out.flush()?;
     if !csv {
         eprintln!("{} row(s)", rows.len());
     }
+    Ok(())
 }
 
 fn parse_finality(s: &str) -> Result<Finality, String> {
@@ -662,7 +985,10 @@ fn write_events(
     }
     let n = q.for_each(|ev| {
         match format {
-            Format::Text => writeln!(out, "{ev}")?,
+            Format::Text => match ev.block_timestamp {
+                Some(t) => writeln!(out, "{} {ev}", format_time(t))?,
+                None => writeln!(out, "{ev}")?,
+            },
             Format::Json => writeln!(out, "{}", event_json(&ev))?,
             Format::Csv(fields) => {
                 write!(
@@ -742,7 +1068,7 @@ fn format_value(v: &DynSolValue) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chainlite::{B256, U256};
+    use chainlite::U256;
 
     #[test]
     fn times() {
@@ -776,6 +1102,57 @@ mod tests {
         ] {
             assert!(parse_time(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn amounts() {
+        for (n, decimals, text) in [
+            ("1500000", 0, "1500000"),
+            ("1500000", 6, "1.5"),
+            ("-1500000", 6, "-1.5"),
+            ("2000000", 6, "2"),
+            ("0", 18, "0"),
+            ("5", 18, "0.000000000000000005"),
+            ("-100", 2, "-1"),
+        ] {
+            assert_eq!(scaled(n, decimals), text);
+        }
+        let max = U256::MAX.to_string();
+        assert_eq!(
+            scaled(U256::MAX, 77),
+            format!("{}.{}", &max[..1], &max[1..])
+        );
+    }
+
+    #[test]
+    fn progress_lines() {
+        let took = std::time::Duration::from_secs(60);
+        assert_eq!(
+            progress(1000, 1500, 2999, took).unwrap(),
+            "25.0% loaded, block 1499 of 2999, about 3 min left"
+        );
+        // Nothing loaded, or the head is not known yet.
+        assert_eq!(progress(1000, 1000, 2999, took), None);
+        assert_eq!(progress(1000, 1000, 0, took), None);
+        assert!(progress(0, 5, 3, took).unwrap().starts_with("100.0%"));
+    }
+
+    #[test]
+    fn relative_times() {
+        let day = parse_time("1d").unwrap();
+        let hours = parse_time("24h").unwrap();
+        assert!(hours - day <= 1);
+        assert_eq!(format_time(951_782_400 + 3_661), "2000-02-29T01:01:01Z");
+    }
+
+    #[test]
+    fn watch_presets() {
+        let a = Address::repeat_byte(0xaa);
+        let events = |s: &str| parse_watch(&format!("{a}={s}")).unwrap().1;
+        assert_eq!(events("erc20"), ERC20);
+        assert_eq!(events("ERC20.Transfer"), ERC20[..1]);
+        assert_eq!(events("erc721.ApprovalForAll"), ERC721[2..]);
+        assert_eq!(events("Ping(uint256)"), ["Ping(uint256)"]);
     }
 
     #[test]

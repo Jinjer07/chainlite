@@ -160,7 +160,9 @@ impl<'a> Query<'a> {
 
     /// [`field_names`](Self::field_names) with the Solidity types; an empty one if events
     /// disagree.
-    pub(crate) fn fields(&self) -> Result<Vec<(String, String)>> {
+    /// For the command-line tool; not part of the stable API.
+    #[doc(hidden)]
+    pub fn fields(&self) -> Result<Vec<(String, String)>> {
         let mut fields: Vec<(String, String)> = Vec::new();
         for (spec, _) in self.parts()? {
             for i in 0..=u8::MAX {

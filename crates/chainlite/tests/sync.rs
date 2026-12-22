@@ -819,3 +819,47 @@ async fn reaches_the_head_of_a_fast_chain() {
     assert_eq!(keys(&stored), direct_keys(&chain));
     db.shutdown().await;
 }
+
+#[tokio::test]
+async fn resume_keeps_what_the_file_holds() {
+    use chainlite::Aggregate;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let chain = build_chain(50, 2);
+    let db = builder(&path, &chain)
+        .aggregate(Aggregate::count("n", "Transfer"))
+        .aggregate(Aggregate::count("m", "Transfer"))
+        .start()
+        .await
+        .unwrap();
+    wait(&db, chain.head()).await;
+    let (watched, events) = (db.watched(), db.stats().unwrap().events);
+    assert!(!watched.is_empty() && events > 0);
+    db.shutdown().await;
+
+    chain.mine(vec![]);
+    let open = || ChainLite::open(&path).rpc_client(chain.clone()).resume();
+    let db = open()
+        .aggregate(Aggregate::count("m", "Transfer").by("from"))
+        .aggregate(Aggregate::balances("Transfer"))
+        .start()
+        .await
+        .unwrap();
+    wait(&db, chain.head()).await;
+    assert_eq!(db.watched(), watched);
+    assert_eq!(db.stats().unwrap().events, events);
+    let mut names: Vec<String> = db.aggregates().iter().map(|a| a.name().into()).collect();
+    names.sort();
+    assert_eq!(names, ["balances", "m", "n"]);
+    assert!(db.aggregate("m").key_type().is_some());
+    // Open here: another handle is refused with a clear error.
+    assert!(matches!(ChainLite::open_readonly(&path), Err(Error::InUse)));
+    db.shutdown().await;
+
+    // Nothing to resume: as without `resume`, and nothing is created.
+    let missing = dir.path().join("missing.db");
+    let b = ChainLite::open(&missing).rpc_client(chain.clone()).resume();
+    assert!(matches!(b.start().await, Err(Error::Config(_))));
+    assert!(ChainLite::open_readonly(&missing).is_err());
+    assert!(!missing.exists());
+}

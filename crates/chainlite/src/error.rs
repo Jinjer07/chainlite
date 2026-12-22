@@ -86,10 +86,10 @@ pub enum Error {
     )]
     DeepReorg(u64),
 
-    /// The database file is open elsewhere (in this or another process), so it cannot be
-    /// compacted.
+    /// The database file is open elsewhere, in this or another process.
     #[error(
-        "the database is open elsewhere; stop the sync and drop every handle before compacting"
+        "the database is open elsewhere: only one process at a time can use a file; stop the \
+         sync that runs on it, or drop the other handle"
     )]
     InUse,
 

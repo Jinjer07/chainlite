@@ -4,6 +4,30 @@ All notable changes are documented here. The project follows [Semantic Versionin
 
 ## [Unreleased]
 
+### Added
+- `Builder::resume` goes on with everything an existing file watches and aggregates.
+  `ChainLite::watched` lists the contracts and events.
+- `where_eq` with text accepts `true`, `false` and negative integers.
+- CLI:
+  - `sync` without `--watch` resumes an existing file; `--watch 0x…=erc20` (or `erc721`,
+    `erc20.Transfer`) instead of a declaration; progress and time left while history loads;
+    `--quiet`.
+  - `query --since` and `--until`, also as `24h` or `7d` ago.
+  - `--decimals` for `balances` and `aggregate`.
+  - `CHAINLITE_RPC` and `CHAINLITE_DB` instead of `--rpc` and `--db`.
+  - `stats` shows what is watched, the first and last event and the file size.
+  - `completions` for bash, zsh, fish and PowerShell.
+  - Mistyped events, fields, aggregates, addresses and URLs are explained at once.
+
+### Changed
+- `chainlite query` prints the time of each event in its text output.
+- Opening a file that is open elsewhere fails with `Error::InUse` instead of `Error::Storage`.
+
+### Fixed
+- `open_readonly`, and `stats` or `query` in the CLI, created a missing file.
+- `chainlite aggregate`, `balances` and `sync` panicked when their output was closed early,
+  as by `| head`.
+
 ## [0.5.0] — 2026-12-22
 
 ### Added

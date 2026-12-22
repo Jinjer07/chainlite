@@ -18,6 +18,10 @@ doc = false
 [dependencies]
 chainlite = { path = "../chainlite", version = "=0.5.0", features = ["parquet", "verify", "ws"] }
 serde_json.workspace = true
-clap = { version = "4", features = ["derive"] }
-tokio = { workspace = true, features = ["signal"] }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+tokio = { workspace = true, features = ["signal", "time"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

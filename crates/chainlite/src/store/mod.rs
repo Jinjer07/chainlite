@@ -343,6 +343,7 @@ impl Store {
         let create = || Database::builder().set_cache_size(cache_size).create(&path);
         let db = match create() {
             Ok(db) => db,
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) => return Err(Error::InUse),
             Err(_) if discard_unfinished(&path) => create()?,
             Err(e) => return Err(e.into()),
         };

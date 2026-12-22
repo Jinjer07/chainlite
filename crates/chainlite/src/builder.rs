@@ -104,6 +104,11 @@ impl ChainLite {
     /// Opens an existing database for queries only, without any network access.
     /// Useful for analytics scripts and for test fixtures checked into a repository.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        // Opening would create it.
+        if !path.exists() {
+            return Err(Error::Config(format!("no such file: {}", path.display())));
+        }
         let store = Store::open(path, DEFAULT_CACHE_SIZE)?;
         let meta = store.meta()?.ok_or_else(|| {
             Error::Config("the file is not an initialised ChainLite database".into())
@@ -237,6 +242,19 @@ impl ChainLite {
         self.shared().chain_id
     }
 
+    /// The watched contracts, each with the declarations of its events.
+    pub fn watched(&self) -> Vec<(Address, Vec<String>)> {
+        let mut out: Vec<(Address, Vec<String>)> = Vec::new();
+        for ((address, _), event) in self.shared().registry.pair_specs() {
+            let event = format!("event {event}");
+            match out.last_mut() {
+                Some((a, events)) if *a == address => events.push(event),
+                _ => out.push((address, vec![event])),
+            }
+        }
+        out
+    }
+
     /// Number of events and cursor positions.
     pub fn stats(&self) -> Result<Stats> {
         self.shared().store.stats()
@@ -358,6 +376,7 @@ pub struct Builder {
     compact_every: Option<(Duration, CompactMode)>,
     watch_from: HashMap<Address, u64>,
     drop_unwatched: bool,
+    resume: bool,
     cache_size: usize,
     aggregates: Vec<Aggregate>,
     #[cfg(feature = "verify")]
@@ -401,6 +420,7 @@ impl Builder {
             compact_every: None,
             watch_from: HashMap::new(),
             drop_unwatched: false,
+            resume: false,
             cache_size: DEFAULT_CACHE_SIZE,
             aggregates: Vec::new(),
             #[cfg(feature = "verify")]
@@ -494,6 +514,50 @@ impl Builder {
     pub fn drop_unwatched(mut self) -> Self {
         self.drop_unwatched = true;
         self
+    }
+
+    /// Goes on with everything an existing file already watches and aggregates, in addition to
+    /// what is configured here, so none of it has to be repeated. An aggregate configured here
+    /// replaces the stored one of the same name.
+    ///
+    /// ```no_run
+    /// # async fn run() -> chainlite::Result<()> {
+    /// let db = chainlite::ChainLite::open("usdc.db")
+    ///     .rpc("https://eth.example-rpc.com")
+    ///     .resume()
+    ///     .start()
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn resume(mut self) -> Self {
+        self.resume = true;
+        self
+    }
+
+    /// Adds the configuration stored in the file; returns the file, now open.
+    async fn load_config(&mut self) -> Result<Option<Store>> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let (path, cache_size) = (self.path.clone(), self.cache_size);
+        let (store, meta, mut aggregates) = blocking(move || {
+            let store = Store::open(&path, cache_size)?;
+            let (meta, aggregates) = (store.meta()?, store.aggregates()?);
+            Ok((store, meta, aggregates))
+        })
+        .await?;
+        let mut watches = meta.map(|m| m.watches).unwrap_or_default();
+        for w in std::mem::take(&mut self.watches) {
+            match watches.iter_mut().find(|o| o.address == w.address) {
+                Some(o) => o.signatures.extend(w.signatures),
+                None => watches.push(w),
+            }
+        }
+        self.watches = watches;
+        aggregates.retain(|a| self.aggregates.iter().all(|b| a.name() != b.name()));
+        aggregates.append(&mut self.aggregates);
+        self.aggregates = aggregates;
+        Ok(Some(store))
     }
 
     /// Maintains a derived table — token balances, a sum or a count — during sync. See
@@ -729,7 +793,11 @@ impl Builder {
     /// Reopening with more watched events than the file holds is fine: their history is
     /// downloaded in the background (see [`watch_from`](Self::watch_from)). Fewer needs
     /// [`drop_unwatched`](Self::drop_unwatched).
-    pub async fn start(self) -> Result<ChainLite> {
+    pub async fn start(mut self) -> Result<ChainLite> {
+        let opened = match self.resume {
+            true => self.load_config().await?,
+            false => None,
+        };
         let registry = Registry::new(&self.watches)?;
         let aggs = AggSet::resolve(self.aggregates.clone(), &registry)?;
         let rpc: Arc<dyn Rpc> = match self.client {
@@ -754,7 +822,10 @@ impl Builder {
         }
         let (path, cache_size) = (self.path, self.cache_size);
         let (store, meta) = blocking(move || {
-            let store = Store::open(&path, cache_size)?;
+            let store = match opened {
+                Some(store) => store,
+                None => Store::open(&path, cache_size)?,
+            };
             let meta = store.meta()?;
             Ok((store, meta))
         })

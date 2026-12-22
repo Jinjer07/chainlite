@@ -325,7 +325,8 @@ impl FieldValue for DynSolValue {
             .ok_or_else(|| "only single-word values (no strings/arrays) can be compared".into())
     }
 }
-/// Parses `0x…` addresses (40 hex digits), `0x…` 32-byte words, or decimal / hex integers.
+/// Parses `0x…` addresses (40 hex digits), `0x…` 32-byte words, decimal / hex integers, negative
+/// decimal integers, `true` and `false`.
 impl FieldValue for str {
     fn to_word(&self) -> std::result::Result<B256, String> {
         let s = self.trim();
@@ -334,6 +335,15 @@ impl FieldValue for str {
         }
         if let Ok(w) = s.parse::<B256>() {
             return Ok(w);
+        }
+        if let Ok(b) = s.parse::<bool>() {
+            return b.to_word();
+        }
+        if s.len() > 1
+            && s.starts_with('-')
+            && let Ok(i) = I256::from_dec_str(s)
+        {
+            return i.to_word();
         }
         s.parse::<U256>()
             .map(|u| B256::from(u.to_be_bytes::<32>()))
@@ -427,6 +437,9 @@ mod tests {
             a.into_word()
         );
         assert_eq!("42".to_word().unwrap(), U256::from(42).to_word().unwrap());
+        assert_eq!("true".to_word().unwrap(), true.to_word().unwrap());
+        assert_eq!("-5".to_word().unwrap(), (-5i64).to_word().unwrap());
         assert!("nope".to_word().is_err());
+        assert!("-".to_word().is_err());
     }
 }
